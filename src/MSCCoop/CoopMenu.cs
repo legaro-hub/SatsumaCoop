@@ -252,7 +252,7 @@ sealed class CoopMenu(NetRunner runner)
 
     bool ShowCampaignDays()
     {
-        if (Application.loadedLevelName != "MainMenu" || launching) return false;
+        if (Application.loadedLevelName != "MainMenu" || launching || runner.Flow.CampaignDays < 0) return false;
         if (runner.Active)
         {
             var session = runner.Session;

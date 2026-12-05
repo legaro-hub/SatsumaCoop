@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Threading;
 using MSCCoop.Net;
 
 namespace MSCCoop;
@@ -22,6 +23,9 @@ sealed class LanTransport : ITransport
     const int MaxPeers = Protocol.MaxRemotePlayers, MaxQueuedBytes = 8 * 1024 * 1024, MaxQueuedFrames = 1024;
     const int FlushBudget = 64 * 1024;
     const double IdentityTimeout = 5;
+    const int GracefulCloseMilliseconds = 1000, MaxGracefulCloses = 8;
+    const int GracefulReadBudget = MaxQueuedBytes + InboxSize;
+    static int gracefulCloses;
     // The game's legacy crypto provider does not expose IDisposable. Keep one
     // process-lifetime instance rather than allocating a native provider per join.
     static readonly RNGCryptoServiceProvider cookieRandom = new();
@@ -39,6 +43,8 @@ sealed class LanTransport : ITransport
         public int InboxCount;
         public readonly Queue<PendingSend> Outbox = new();
         public int QueuedBytes;
+        public bool WriteFailed;
+        public int CloseStarted;
     }
     readonly bool isHost;
     readonly Socket udp, listener;
@@ -105,7 +111,7 @@ sealed class LanTransport : ITransport
             if (length > Protocol.MaxUnreliableBytes) return false;
             var statePeer = Find(peerId);
             var target = isHost ? statePeer?.Udp : (peerId == HostId ? hostUdp : null);
-            if (target == null || statePeer == null || statePeer.Cookie == 0) return false;
+            if (target == null || statePeer == null || statePeer.Cookie == 0 || statePeer.WriteFailed) return false;
             WriteULong(frame, 0, LocalId); WriteULong(frame, 8, statePeer.Cookie); frame[16] = (byte)Channel.State;
             Buffer.BlockCopy(data, 0, frame, UdpHeader, length);
             try { return udp.SendTo(frame, length + UdpHeader, SocketFlags.None, target) == length + UdpHeader; }
@@ -156,7 +162,7 @@ sealed class LanTransport : ITransport
                 if (!PopFrame(p, buffer, out ch, out count, out malformed))
                 {
                     if (malformed) { Lose(p); break; }
-                    if (pumped) break;
+                    if (pumped) { if (p.WriteFailed) Lose(p); break; }
                     pumped = true;
                     if (!Pump(p)) { Lose(p); break; }
                     continue;
@@ -187,7 +193,47 @@ sealed class LanTransport : ITransport
     public void Close(ulong peerId)
     {
         var p = Find(peerId); if (p == null) return;
-        p.Tcp.Close(); peers.Remove(p);
+        peers.Remove(p);
+        // Detach ownership before queuing: the main thread will never touch this
+        // socket again. Closing a TCP socket with unread peer data can reset the
+        // connection and discard a Disconnect that Send already accepted.
+        if (p.WriteFailed || Interlocked.Increment(ref gracefulCloses) > MaxGracefulCloses)
+        {
+            if (!p.WriteFailed) Interlocked.Decrement(ref gracefulCloses);
+            p.Tcp.Close(); return;
+        }
+        p.CloseStarted = Environment.TickCount;
+        if (!ThreadPool.QueueUserWorkItem(GracefulClose, p))
+        { Interlocked.Decrement(ref gracefulCloses); p.Tcp.Close(); }
+    }
+    static void GracefulClose(object state)
+    {
+        var p = (Peer)state;
+        bool shutdown = false;
+        int remaining = GracefulReadBudget;
+        try
+        {
+            while ((uint)(Environment.TickCount - p.CloseStarted) < GracefulCloseMilliseconds && remaining > 0)
+            {
+                if (!Flush(p, FlushBudget)) return;
+                if (!shutdown && p.Outbox.Count == 0)
+                { p.Tcp.Shutdown(SocketShutdown.Send); shutdown = true; }
+                for (int reads = 0; reads < 8 && remaining > 0 && p.Tcp.Poll(0, SelectMode.SelectRead); reads++)
+                {
+                    int count = p.Tcp.Receive(p.Inbox, 0, Math.Min(p.Inbox.Length, remaining), SocketFlags.None);
+                    if (count == 0) return;
+                    remaining -= count;
+                }
+                Thread.Sleep(1);
+            }
+        }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            p.Outbox.Clear(); p.QueuedBytes = 0; p.Tcp.Close();
+            Interlocked.Decrement(ref gracefulCloses);
+        }
     }
     public void Update(double now)
     {
@@ -223,7 +269,8 @@ sealed class LanTransport : ITransport
         {
             if (i >= peers.Count) continue;
             var p = peers[i];
-            if ((p.Id == 0 && now - p.AcceptedAt > IdentityTimeout) || !Flush(p, FlushBudget)) Lose(p);
+            if (p.Id == 0 && now - p.AcceptedAt > IdentityTimeout) { Lose(p); continue; }
+            if (!p.WriteFailed && !Flush(p, FlushBudget)) FailWrite(p);
         }
     }
     public void Dispose()
@@ -235,7 +282,8 @@ sealed class LanTransport : ITransport
     bool SendFrame(Peer peer, byte channel, byte[] data, int length)
     {
         if (length <= 0 || length > Protocol.MaxReliableBytes || data == null || length > data.Length) return false;
-        if (!Flush(peer, FlushBudget)) { Lose(peer); return false; }
+        if (peer.WriteFailed) return false;
+        if (!Flush(peer, FlushBudget)) { FailWrite(peer); return false; }
         if (peer.Outbox.Count >= MaxQueuedFrames || length + TcpHeader > MaxQueuedBytes - peer.QueuedBytes) return false;
         var copy = new byte[length + TcpHeader];
         copy[0] = (byte)length; copy[1] = (byte)(length >> 8); copy[2] = channel;
@@ -243,7 +291,13 @@ sealed class LanTransport : ITransport
         peer.Outbox.Enqueue(new PendingSend { Data = copy }); peer.QueuedBytes += copy.Length;
         // Eager but nonblocking: SaveBegin must leave before a Unity level load blocks Update.
         if (Flush(peer, FlushBudget)) return true;
-        Lose(peer); return false;
+        FailWrite(peer); return false;
+    }
+    static void FailWrite(Peer peer)
+    {
+        // A failed send does not invalidate complete frames already received.
+        // Keep the read side until Receive drains them and observes EOF/error.
+        peer.WriteFailed = true; peer.Outbox.Clear(); peer.QueuedBytes = 0;
     }
     static bool Flush(Peer p, int budget)
     {

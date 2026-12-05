@@ -102,6 +102,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         public double NextRetry;
         public readonly uint[] GuestSequence = new uint[Protocol.MaxPlayers];
         public readonly Connection[] GuestConnection = new Connection[Protocol.MaxPlayers];
+        public readonly RepairRetry[] RepairRetries = new RepairRetry[Protocol.MaxPlayers];
         public uint Revision;
         public uint ReceivedRevision;
         public double NextFull;
@@ -110,6 +111,8 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         public ushort FrozenEpoch;
         public float FrozenTail;
     }
+
+    sealed class RepairRetry { public uint Sequence; public float Delta; }
 
     struct SeedValue { public uint Id, Revision, Receipt; public float Total; }
     sealed class WearSeed
@@ -742,6 +745,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         {
             value.GuestConnection[peer.Slot] = peer;
             value.GuestSequence[peer.Slot] = 0;
+            value.RepairRetries[peer.Slot] = null;
         }
         return value.GuestSequence[peer.Slot];
     }
@@ -988,6 +992,34 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         value.Value.Value = value.Last + unsent; ValuesApplied++;
     }
 
+    void SendRepairRebase(Connection peer, Wear value, RepairRetry retry, ushort rejectedEpoch, ushort currentEpoch)
+    {
+        var writer = session.BeginMessage(MessageType.DamageValues);
+        writer.WriteByte(6); writer.WriteByte(1); writer.WriteUInt(value.Id); writer.WriteUInt(retry.Sequence);
+        writer.Write(rejectedEpoch, 16); writer.Write(currentEpoch, 16); writer.WriteUInt(value.Revision);
+        writer.WriteFloat(retry.Delta); writer.WriteFloat(value.Total);
+        if (!writer.Overflow && session.Send(peer, Channel.Control)) Sent++;
+    }
+
+    void ReadRepairRebase(Connection from, BitReader reader)
+    {
+        if (session.IsHost || from != session.HostConnection || !CurrentSavePeer(from) || reader.RemainingBits != 200)
+        { Rejected++; return; }
+        var version = reader.ReadByte(); var id = reader.ReadUInt(); var sequence = reader.ReadUInt();
+        var rejectedEpoch = (ushort)reader.Read(16); var currentEpoch = (ushort)reader.Read(16);
+        var revision = reader.ReadUInt(); var delta = reader.ReadFloat(); var total = reader.ReadFloat();
+        if (reader.Overflow || version != 1 || sequence == 0 || !byValue.TryGetValue(id, out var value) ||
+            !value.HasPending || sequence != value.SentSequence || rejectedEpoch != value.PendingEpoch ||
+            !Seq.IsNewer(currentEpoch, rejectedEpoch) || !Finite(delta) || delta != value.PendingDelta ||
+            !MayChange(value, delta, false) || !Finite(total) || total < value.Min || total > value.Max)
+        { Rejected++; return; }
+        // NOT_APPLIED is not an ordinary ACK. Preserve the immutable operation ID
+        // and delta, rebase on a current host total, then resubmit in its epoch.
+        if (revision >= value.ReceivedRevision) ApplyWearTotal(value, revision, 0, total);
+        value.PendingEpoch = currentEpoch; value.NextRetry = 0;
+        SendWearDelta(value);
+    }
+
     bool CurrentSavePeer(Connection peer) => peer != null && peer.Established && !peer.Loading &&
         peer.Slot < Protocol.MaxPlayers && peer.Slot != session.LocalSlot && session.Connections.Contains(peer) &&
         session.Players[peer.Slot] != null && session.Players[peer.Slot].Id == peer.Id;
@@ -1093,6 +1125,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         if (kind == 3) { ReadSaveBarrier(from, reader); return; }
         if (kind == 4) { ReadWearSeed(from, reader); return; }
         if (kind == 5) { ReadWearSeedReceipt(from, reader); return; }
+        if (kind == 6) { ReadRepairRebase(from, reader); return; }
         var id = reader.ReadUInt();
         var sequence = reader.ReadUInt();
         if (kind == 2) { ReadRepair(from, reader, id, sequence); return; }
@@ -1107,16 +1140,28 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
             { Rejected++; return; }
             if (sequence <= GuestReceipt(value, from))
             { SendWearTotal(value); return; }
+            var retry = value.RepairRetries[from.Slot];
+            // Stop-and-wait permits one unresolved repair per connection/value.
+            // A changed payload or a future ID cannot replace that operation.
+            if (retry != null && (retry.Sequence != sequence || retry.Delta != delta)) { Rejected++; return; }
+            if (retry != null && epoch != ownerEpoch && !Seq.IsNewer(ownerEpoch, epoch)) { Rejected++; return; }
+            if (epoch != ownerEpoch && MayChange(value, delta, false) && Seq.IsNewer(ownerEpoch, epoch))
+            {
+                if (retry == null) value.RepairRetries[from.Slot] = retry = new RepairRetry { Sequence = sequence, Delta = delta };
+                Rejected++; SendRepairRebase(from, value, retry, epoch, ownerEpoch); return;
+            }
             if (epoch != ownerEpoch || !MayChange(value, delta, from.Slot == owner))
             {
                 // A handover can overtake an in-flight delta. Acknowledge rejection as well, so
                 // the former writer can discard that pending delta and keep sending future repairs.
                 value.GuestSequence[from.Slot] = sequence;
+                value.RepairRetries[from.Slot] = null;
                 Rejected++;
                 SendWearTotal(value);
                 return;
             }
             value.GuestSequence[from.Slot] = sequence;
+            value.RepairRetries[from.Slot] = null;
             // Include an unsampled host repair before committing the guest's wear delta.
             var local = value.Value.Value - value.Last;
             if (Finite(local) && MayChange(value, local, owner == session.LocalSlot)) value.Total += local;
