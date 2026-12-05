@@ -81,6 +81,7 @@ sealed class FsmSync(ObjectRegistry registry, ObjectSync objects)
     public System.Func<bool> IsLocallyDead { get; set; }
     readonly HingedPartSync hinges = new(registry, objects);
     readonly HouseDoorSync houseDoors = new(registry);
+    public IResyncSection HouseDoorResync => houseDoors;
     readonly LightingSync lighting = new(registry);
     public void DumpLighting(System.IO.TextWriter writer) => lighting.Dump(writer);
     readonly MechanismSync mechanisms = new(registry, objects);

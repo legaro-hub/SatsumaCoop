@@ -17,6 +17,7 @@ sealed class ItemContentSync(ObjectRegistry registry)
 {
     readonly WoodCarrierSync carriers = new(registry);
     const MessageType DeltaMessage = (MessageType)77, TotalMessage = (MessageType)78, UseMessage = (MessageType)79;
+    const MessageType SaveBarrierMessage = (MessageType)138;
     const int MaxRequests = 4096, MaxPending = 64;
     const string WaitState = "SATCOOP_ContentApproval", AllowEvent = "SATCOOP_CONTENT_ALLOW", DenyEvent = "SATCOOP_CONTENT_DENY";
     sealed class Delta { public uint Sequence; public float Value; }
@@ -73,6 +74,9 @@ sealed class ItemContentSync(ObjectRegistry registry)
     bool ready;
     double nextPoll, nextFull, nextScan;
     uint sequence, useSequence;
+    uint saveSerial, saveBarrier, guestSaveBarrier;
+    double saveRetry, guestSaveRetry;
+    readonly Dictionary<Connection, bool> savePeers = new();
     public int Accepted { get; private set; }
     public int Rejected { get; private set; }
     public int UsesAccepted { get; private set; }
@@ -156,6 +160,7 @@ sealed class ItemContentSync(ObjectRegistry registry)
         flags.Clear(); disabledFsms.Clear(); scalars.Clear(); gates.Clear(); seen.Clear();
         Array.Clear(lastDelta, 0, lastDelta.Length); acceptedUses.Clear();
         sequence = useSequence = 0; nextPoll = nextFull = nextScan = 0;
+        saveBarrier = guestSaveBarrier = 0; saveRetry = guestSaveRetry = 0; savePeers.Clear();
         Accepted = Rejected = UsesAccepted = 0;
     }
     public void OnGameReady()
@@ -433,6 +438,7 @@ sealed class ItemContentSync(ObjectRegistry registry)
                     var pouring = flag.Fsm.FsmVariables.FindFsmBool("Pouring");
                     if (pouring != null) pouring.Value = false;
                 }
+        ContinueGuestSave();
         if (session.Now < nextPoll) return;
         nextPoll = session.Now + .2;
         bool full = session.Now >= nextFull;
@@ -457,12 +463,12 @@ sealed class ItemContentSync(ObjectRegistry registry)
         var owner = scalar.Object.Owner;
         return owner.Owner == actor && owner.Held;
     }
-    void Observe(Scalar scalar)
+    bool Observe(Scalar scalar)
     {
         float current = scalar.Integer != null ? scalar.Integer.Value : scalar.Value.Value;
-        if (!Finite(current)) { Put(scalar, scalar.Seen); Rejected++; return; }
+        if (!Finite(current)) { Put(scalar, scalar.Seen); Rejected++; return true; }
         float delta = current - scalar.Seen;
-        if (Mathf.Abs(delta) < .00001f) return;
+        if (Mathf.Abs(delta) < .00001f) return true;
         if (session.IsHost)
         {
             scalar.Total = Mathf.Clamp(scalar.Total + delta, 0, scalar.Max);
@@ -475,15 +481,16 @@ sealed class ItemContentSync(ObjectRegistry registry)
             // other negative use requires the same exclusive held owner as ObjectSync.
             if (scalar.MirrorOnly || (scalar.Liquid && (delta < 0 || !scalar.AllowPositiveExternal)) || (!scalar.Liquid && !CanSpend(scalar, session.LocalSlot)) ||
                 scalar.Pending.Count >= MaxPending || sequence == uint.MaxValue)
-            { Put(scalar, scalar.Seen); Rejected++; return; }
+            { Put(scalar, scalar.Seen); Rejected++; return true; }
             var change = new Delta { Sequence = ++sequence, Value = delta };
             float previousSeen = scalar.Seen;
             scalar.Pending.Add(change); scalar.Seen = current;
             var w = session.BeginMessage(DeltaMessage);
             w.WriteUInt(scalar.Id); w.WriteUInt(change.Sequence); w.WriteFloat(delta);
             if (session.Send(session.HostConnection, Channel.Control)) scalar.LastSent = change.Sequence;
-            else { scalar.Pending.Remove(change); scalar.Seen = previousSeen; Rejected++; }
+            else { scalar.Pending.Remove(change); scalar.Seen = previousSeen; Rejected++; return false; }
         }
+        return true;
     }
     static void Put(Scalar scalar, float value)
     {
@@ -573,9 +580,136 @@ sealed class ItemContentSync(ObjectRegistry registry)
         return !r.Overflow && remaining >= 0 && remaining <= 7 && (remaining == 0 || r.Read(remaining) == 0);
     }
 
+    bool CurrentSavePeer(Connection peer) => peer != null && peer.Established && !peer.Loading &&
+        peer.Slot < Protocol.MaxPlayers && peer.Slot != session.LocalSlot && session.Connections.Contains(peer) &&
+        session.Players[peer.Slot] != null && session.Players[peer.Slot].Id == peer.Id;
+
+    bool SendSaveBarrier(Connection peer, byte mode, uint token)
+    {
+        if (peer == null || !peer.Established || token == 0) return false;
+        var w = session.BeginMessage(SaveBarrierMessage);
+        w.WriteByte(1); w.WriteByte(mode); w.WriteUInt(token);
+        return !w.Overflow && session.Send(peer, Channel.Control);
+    }
+
+    // Container content is deliberately outside SharedValueSync. Flush native work even
+    // between polling ticks, then wait for its own receipts before approving a save.
+    bool FlushForSave()
+    {
+        bool complete = true;
+        foreach (var scalar in scalars.Values)
+        {
+            if (scalar.Object.Go == null || scalar.Fsm == null) continue;
+            if (!Observe(scalar)) complete = false;
+            float value = scalar.Integer != null ? scalar.Integer.Value : scalar.Value.Value;
+            if (!Finite(value) || Mathf.Abs(value - scalar.Seen) >= .00001f || scalar.Pending.Count != 0) complete = false;
+        }
+        foreach (var gate in gates.Values) if (gate.Pending != 0) complete = false;
+        return complete;
+    }
+
+    void ContinueGuestSave()
+    {
+        if (!Active || session.IsHost || guestSaveBarrier == 0 || session.Now < guestSaveRetry) return;
+        guestSaveRetry = session.Now + .25;
+        if (!FlushForSave())
+        {
+            // A full host snapshot has no per-request ACK. Repeating the original
+            // sequence also recovers a refused ACK enqueue without applying twice.
+            foreach (var scalar in scalars.Values)
+                foreach (var pending in scalar.Pending)
+                {
+                    var w = session.BeginMessage(DeltaMessage);
+                    w.WriteUInt(scalar.Id); w.WriteUInt(pending.Sequence); w.WriteFloat(pending.Value);
+                    if (session.Send(session.HostConnection, Channel.Control)) scalar.LastSent = Math.Max(scalar.LastSent, pending.Sequence);
+                }
+            foreach (var gate in gates.Values)
+                if (gate.Pending != 0)
+                {
+                    WriteUse(new Use { Actor = session.LocalSlot, Sequence = gate.Pending, Object = gate.Id }, false);
+                    session.Send(session.HostConnection, Channel.Control);
+                }
+            return;
+        }
+        // All deltas and use receipts have completed; this ACK uses the same ordered
+        // reliable channel, so the host has already applied the reported native work.
+        if (SendSaveBarrier(session.HostConnection, 1, guestSaveBarrier)) guestSaveBarrier = 0;
+    }
+
+    void ReadSaveBarrier(Connection from, BitReader r)
+    {
+        if (!CurrentSavePeer(from) || r.Overflow || r.RemainingBits != 48) { Rejected++; return; }
+        byte version = r.ReadByte(), mode = r.ReadByte(); uint token = r.ReadUInt();
+        if (version != 1 || mode > 2 || token == 0 || r.Overflow || r.RemainingBits != 0) { Rejected++; return; }
+        if (session.IsHost)
+        {
+            if (mode == 1 && token == saveBarrier && savePeers.ContainsKey(from)) savePeers[from] = true;
+            else Rejected++;
+            return;
+        }
+        if (from != session.HostConnection || mode == 1) { Rejected++; return; }
+        if (mode == 2)
+        {
+            if (guestSaveBarrier == token) { guestSaveBarrier = 0; guestSaveRetry = 0; }
+            return;
+        }
+        if (guestSaveBarrier != token) { Scan(); guestSaveBarrier = token; guestSaveRetry = 0; }
+        ContinueGuestSave();
+    }
+
+    public bool PrepareNativeSave()
+    {
+        if (session == null || session.State != SessionState.Connected) return true;
+        if (!session.IsHost || !ready) return false;
+        if (saveBarrier == 0) Scan();
+        if (!FlushForSave()) return false;
+        bool started = saveBarrier == 0;
+        if (started)
+        {
+            saveSerial++; if (saveSerial == 0) saveSerial++;
+            saveBarrier = saveSerial; saveRetry = 0; savePeers.Clear();
+        }
+        // Track the connection instance, not a reusable player slot. A departed or
+        // loading world cannot supply resource changes for this save.
+        var removed = new List<Connection>();
+        foreach (var peer in savePeers.Keys) if (!CurrentSavePeer(peer)) removed.Add(peer);
+        foreach (var peer in removed) savePeers.Remove(peer);
+        bool joined = false;
+        foreach (var peer in session.Connections)
+            if (CurrentSavePeer(peer) && !savePeers.ContainsKey(peer)) { savePeers.Add(peer, false); joined = true; }
+        if (joined && !started)
+        {
+            // Steam IDs can reconnect into new Connection objects. Rotate the token
+            // so a delayed ACK from that player's previous connection cannot count.
+            saveSerial++; if (saveSerial == 0) saveSerial++;
+            saveBarrier = saveSerial; saveRetry = 0;
+            foreach (var peer in session.Connections) if (savePeers.ContainsKey(peer)) savePeers[peer] = false;
+        }
+        bool complete = true;
+        foreach (var pair in savePeers) if (!pair.Value) complete = false;
+        if (!complete)
+        {
+            if (session.Now >= saveRetry)
+            {
+                saveRetry = session.Now + .25;
+                foreach (var pair in savePeers) if (!pair.Value) SendSaveBarrier(pair.Key, 0, saveBarrier);
+            }
+            return false;
+        }
+        saveBarrier = 0; savePeers.Clear(); return true;
+    }
+
+    public void CancelSavePreparation()
+    {
+        if (session != null && session.IsHost && saveBarrier != 0)
+            foreach (var peer in savePeers.Keys) if (CurrentSavePeer(peer)) SendSaveBarrier(peer, 2, saveBarrier);
+        saveBarrier = guestSaveBarrier = 0; saveRetry = guestSaveRetry = 0; savePeers.Clear();
+    }
+
     void OnMessage(Connection from, MessageType type, BitReader r)
     {
-        if (!Active || (type != DeltaMessage && type != TotalMessage && type != UseMessage)) return;
+        if (!Active || (type != DeltaMessage && type != TotalMessage && type != UseMessage && type != SaveBarrierMessage)) return;
+        if (type == SaveBarrierMessage) { ReadSaveBarrier(from, r); return; }
         if (type == UseMessage)
         {
             bool canonical = r.ReadBool(); byte actor = r.ReadByte();
@@ -624,7 +758,9 @@ sealed class ItemContentSync(ObjectRegistry registry)
             if (!ValidTail(r) || session.IsHost || from != session.HostConnection || actor >= Protocol.MaxPlayers || !Finite(total) || total < 0 || total > scalar.Max || (scalar.Integer != null && total != Mathf.Round(total)))
             { Rejected++; return; }
             if (actor == session.LocalSlot && request > scalar.LastSent) { Rejected++; return; }
-            Observe(scalar); // capture local native work since the last polling pass before replacing.
+            // A refused local enqueue is still native work, not permission to erase
+            // it with a host snapshot. The next poll/barrier retries that delta.
+            if (!Observe(scalar)) return;
             if (actor == session.LocalSlot && request >= scalar.LastAck)
             { scalar.LastAck = request; scalar.Pending.RemoveAll(p => p.Sequence <= request); }
             if (revision < scalar.Revision) return;

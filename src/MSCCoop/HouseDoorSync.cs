@@ -11,7 +11,7 @@ namespace MSCCoop;
 // Only the nine native animated home doors. Native clips, key checks, colliders
 // and DoorOpen actions remain intact. A completed clip is sampled at its authored endpoint;
 // no physics body or save is written.
-sealed class HouseDoorSync(ObjectRegistry registry)
+sealed class HouseDoorSync(ObjectRegistry registry) : IResyncSection
 {
  const string OpenEvent="SATSUMACOOP_HOUSE_OPEN",CloseEvent="SATSUMACOOP_HOUSE_CLOSE";
  sealed class Door
@@ -30,6 +30,47 @@ sealed class HouseDoorSync(ObjectRegistry registry)
  Session session;HouseDoorLedger ledger=new();HouseDoorReplica replica=new();uint epoch;double nextSnapshot;
  public int Sent{get;private set;}public int Applied{get;private set;}public int Rejected{get;private set;}public int EndpointSamples{get;private set;}
  bool Active=>session!=null&&session.State==SessionState.Connected&&Application.loadedLevelName=="GAME";
+ byte IResyncSection.Id=>1;
+ bool Comparable()
+ {
+  if(!Active)return false;
+  for(int i=0;i<doors.Length;i++)
+  {
+   var door=doors[i];
+   if(!Ready(door)||!session.IsHost&&replica.Pending(i)||!BindAnimation(door)||
+      door.Fsm.ActiveStateName=="Open door"||door.Fsm.ActiveStateName=="Close door"||door.Animation.isPlaying)return false;
+  }
+  return true;
+ }
+ bool IResyncSection.Ready=>Comparable();
+ bool IResyncSection.Read(List<ResyncEntry> into)
+ {
+  // Compare the settled native flag AND the displayed pivot. Comparing only the
+  // network target would hide a clip that never reached its endpoint.
+  if(!Comparable())return false;
+  int start=into.Count;
+  for(int i=0;i<doors.Length;i++)
+  {
+   var door=doors[i];
+   var q=door.AnimationTarget.transform.localRotation;
+   if(!HouseDoorPoseCode.TryEncode(door.Open.Value,q.x,q.y,q.z,q.w,out var value))
+   {into.RemoveRange(start,into.Count-start);return false;}
+   into.Add(new ResyncEntry((uint)i+1,value));
+  }
+  return true;
+ }
+ bool IResyncSection.Apply(uint key,ulong value)
+ {
+  if(!Active||session.IsHost||key<1||key>doors.Length||!HouseDoorPoseCode.Valid(value))return false;
+  int index=(int)key-1;var door=doors[index];
+  if(!Ready(door)||replica.Pending(index)||door.Fsm.ActiveStateName=="Open door"||
+     door.Fsm.ActiveStateName=="Close door"||!BindAnimation(door)||door.Animation.isPlaying)return false;
+  bool open=(value&1)!=0;
+  // A stale repair must not overtake the ordered canonical door snapshot.
+  if((replica.Known&(1<<index))==0||((replica.Opens&(1<<index))!=0)!=open)return false;
+  Apply(index,open);
+  return true;
+ }
  public void Attach(Session value)
  {
   Detach();session=value;if(session==null)return;

@@ -391,6 +391,8 @@ sealed class CoopMenu(NetRunner runner)
         {
             GUILayout.Label(runner.AssemblyStatus, dim);
             if (GUILayout.Button("Записать отчёт об ошибке", GUILayout.Height(30))) pending = runner.Dump;
+            if (GUILayout.Button("Пересинхронизировать двери дома", GUILayout.Height(30))) pending = runner.RequestResync;
+            GUILayout.Label(runner.ResyncStatus, dim);
             DrawRecovery();
             if (session.IsHost)
             {

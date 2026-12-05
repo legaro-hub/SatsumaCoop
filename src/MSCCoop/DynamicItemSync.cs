@@ -83,6 +83,8 @@ sealed class DynamicItemSync(ObjectRegistry registry, FsmSync fsms, SpawnSync sp
     public int UnsupportedContents { get; private set; }
     public int Prefabs => templates.Count;
     public int Pending => pending.Count;
+    public bool PrepareNativeSave() => pending.Count == 0 && contents.PrepareNativeSave();
+    public void CancelSavePreparation() => contents.CancelSavePreparation();
     public string DebugStatus => "Динамические: шаблонов " + Prefabs + ", Create/Destroy " + NativeCreateActions + "/" +
         NativeDestroyActions + ", перехватов " + CaptureHooks + ", принято/получено " + Accepted + "/" + Applied +
         ", ожидают " + Pending + ", неизвестных " + UnknownBirths + ", отклонено " + Rejected +
