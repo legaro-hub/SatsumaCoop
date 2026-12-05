@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$GamePath,
     [string]$Compiler = $env:MSC_CSC_PATH,
-    [ValidateRange(1,65535)][int]$BuildNumber = 8
+    [ValidateRange(1,65535)][int]$BuildNumber = 9
 )
 $ErrorActionPreference = 'Stop'
 $taskProjectRoot = $PSScriptRoot
@@ -35,7 +35,7 @@ $taskArgs = @('/nologo','/noconfig','/nostdlib+','/target:library','/runtimeMeta
     '/langversion:latest','/codepage:65001','/deterministic+','/optimize+','/warn:4','/warnaserror+',
     ('/pathmap:' + $taskProjectRoot + '=/_/SatsumaCoop'), ('/out:' + $taskOutput))
 foreach ($taskReference in @('mscorlib','System','System.Core','MSCLoader','0Harmony','Assembly-CSharp',
-    'ES2','PlayMaker','Assembly-CSharp-firstpass','UnityEngine','cInput')) {
+    'ES2','PlayMaker','Assembly-CSharp-firstpass','UnityEngine','UnityEngine.UI','cInput')) {
     $taskReferencePath = Join-Path $taskManaged ($taskReference + '.dll')
     if (-not (Test-Path -LiteralPath $taskReferencePath -PathType Leaf)) { throw ('Missing reference: ' + $taskReferencePath) }
     $taskArgs += '/reference:' + $taskReferencePath
@@ -56,6 +56,9 @@ foreach ($taskLook in 0..11) {
 $taskMenuAsset = Join-Path $taskAssets 'menu-avatar.bin'
 if (-not (Test-Path -LiteralPath $taskMenuAsset -PathType Leaf)) { throw ('Missing menu asset: ' + $taskMenuAsset) }
 $taskArgs += '/resource:' + $taskMenuAsset + ',SatsumaCoop.MenuAvatar'
+$taskInfoBanner = Join-Path $taskAssets 'coop-info.png'
+if (-not (Test-Path -LiteralPath $taskInfoBanner -PathType Leaf)) { throw ('Missing info banner: ' + $taskInfoBanner) }
+$taskArgs += '/resource:' + $taskInfoBanner + ',SatsumaCoop.InfoBanner'
 & $Compiler @taskArgs
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
 $taskAssembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($taskOutput))

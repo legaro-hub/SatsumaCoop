@@ -15,7 +15,7 @@ public class CoopMod : Mod
     public override string Version => BuildIdentity.Version;
     public override string Author => "Адаптация ИИ; Dook'Aleys; Говяжья Голова";
     public override Game SupportedGames => Game.MySummerCar;
-    public override string Description => "Совместная сборка Сатсумы для трёх игроков через Steam или IP. Основа: MSC Co-op (CC BY-NC-SA 4.0).";
+    public override string Description => ModInformation.Summary + "\nDiscord: " + ModInformation.DiscordUrl + "\nGitHub: " + ModInformation.GitHubUrl;
 
     NetRunner runner;
     bool commandAdded;
@@ -40,6 +40,7 @@ public class CoopMod : Mod
 
     void Init()
     {
+        ModInformation.Install();
         if (runner != null)
             return;
         var go = new GameObject("MSCCoop");
