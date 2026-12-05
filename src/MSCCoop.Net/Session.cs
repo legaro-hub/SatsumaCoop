@@ -67,6 +67,106 @@ public sealed class Session
     double now;
     double connectStarted;
     double nextHello;
+    HostSaveCoordinator hostSave = new();
+    readonly Connection[] hostSavePeers = new Connection[Protocol.MaxPlayers];
+    double nextHostSaveNotice;
+    readonly Connection[] hostSaveCancels = new Connection[Protocol.MaxPlayers];
+    uint hostSaveCancelToken;
+    double hostSaveCancelDeadline, nextHostSaveCancel;
+
+    // Enabled by GameFlow only after GAME is ready; this does not change loading,
+    // ownership or the ordinary activity timestamp of any connection.
+    public bool HostSaveNoticesEnabled { get; set; }
+    public bool HostIsSaving => !IsHost && hostSave.Active(now);
+    public HostSavePhase NativeSavePhase => hostSave.Phase;
+
+    public HostSavePhase PrepareNativeSave()
+    {
+        if (!IsHost || State != SessionState.Connected || !HostSaveNoticesEnabled || holding) return HostSavePhase.Failed;
+        if (!FlushHostSaveCancels()) return now >= hostSaveCancelDeadline ? HostSavePhase.Failed : HostSavePhase.Waiting;
+        hostSave.Tick(now);
+        if (hostSave.Phase == HostSavePhase.Idle)
+        {
+            byte expected = 0;
+            Array.Clear(hostSavePeers, 0, hostSavePeers.Length);
+            foreach (var peer in connections)
+            {
+                if (!peer.Established || peer.Loading || peer.Slot == 0 || peer.Slot >= hostSavePeers.Length) return HostSavePhase.Failed;
+                expected |= (byte)(1 << peer.Slot); hostSavePeers[peer.Slot] = peer;
+            }
+            if (!hostSave.Begin(expected, now)) return HostSavePhase.Failed;
+            nextHostSaveNotice = 0;
+        }
+        foreach (var peer in connections)
+            if (!peer.Established || peer.Loading || peer.Slot == 0 || peer.Slot >= hostSavePeers.Length || !ReferenceEquals(hostSavePeers[peer.Slot], peer)) return HostSavePhase.Failed;
+        foreach (var peer in hostSavePeers) if (peer != null && !connections.Contains(peer)) return HostSavePhase.Failed;
+        SendHostSaveNotices();
+        return hostSave.Phase;
+    }
+
+    public void CancelNativeSave()
+    {
+        uint token = hostSave.Token;
+        if (IsHost && token != 0 && hostSave.Phase != HostSavePhase.Idle)
+        {
+            hostSaveCancelToken = token; hostSaveCancelDeadline = now + HostSaveCoordinator.GraceSeconds; nextHostSaveCancel = 0;
+            foreach (var peer in hostSavePeers)
+                if (peer != null && connections.Contains(peer)) hostSaveCancels[peer.Slot] = peer;
+            FlushHostSaveCancels();
+        }
+        hostSave.Cancel(token); Array.Clear(hostSavePeers, 0, hostSavePeers.Length);
+    }
+
+    // A successful reliable-Control enqueue orders Cancel before any next
+    // Prepare. On backpressure keep exact peers instead of losing the release.
+    bool FlushHostSaveCancels()
+    {
+        if (hostSaveCancelToken == 0) return true;
+        bool pending = false;
+        bool retry = now < hostSaveCancelDeadline && now >= nextHostSaveCancel;
+        for (int i = 1; i < hostSaveCancels.Length; i++)
+        {
+            var peer = hostSaveCancels[i]; if (peer == null) continue;
+            if (!connections.Contains(peer) || retry && SendHostSave(peer, HostSaveKind.Cancel, hostSaveCancelToken)) hostSaveCancels[i] = null;
+            else pending = true;
+        }
+        if (retry) nextHostSaveCancel = now + HostSaveCoordinator.RetrySeconds;
+        if (!pending) hostSaveCancelToken = 0;
+        return !pending;
+    }
+
+    bool SendHostSave(Connection peer, HostSaveKind kind, uint token)
+    {
+        HostSaveMessages.Write(BeginMessage(HostSaveMessages.Type), new HostSavePacket { Kind = kind, Token = token });
+        return Send(peer, Channel.Control);
+    }
+
+    void SendHostSaveNotices()
+    {
+        if (!IsHost || hostSave.Phase != HostSavePhase.Waiting || now < nextHostSaveNotice) return;
+        nextHostSaveNotice = now + HostSaveCoordinator.RetrySeconds;
+        foreach (var peer in hostSavePeers)
+            if (peer != null && connections.Contains(peer) && (hostSave.Acknowledged & (1 << peer.Slot)) == 0)
+                SendHostSave(peer, HostSaveKind.Prepare, hostSave.Token);
+    }
+
+    bool SaveSilenceAllowed(Connection peer) => hostSave.Active(now) && (IsHost ?
+        peer.Slot < hostSavePeers.Length && ReferenceEquals(hostSavePeers[peer.Slot], peer) : ReferenceEquals(peer, HostConnection));
+
+    void HandleHostSave(Connection peer)
+    {
+        if (!peer.Established || !HostSaveMessages.TryRead(reader, out var packet)) return;
+        if (IsHost)
+        {
+            if (packet.Kind == HostSaveKind.Acknowledge && peer.Slot < hostSavePeers.Length && ReferenceEquals(hostSavePeers[peer.Slot], peer))
+                hostSave.Acknowledge(peer.Slot, packet.Token, now);
+            return;
+        }
+        if (!ReferenceEquals(peer, HostConnection)) return;
+        if (packet.Kind == HostSaveKind.Prepare && HostSaveNoticesEnabled && !holding && !peer.Loading && hostSave.Receive(packet.Token, now))
+            SendHostSave(peer, HostSaveKind.Acknowledge, packet.Token);
+        else if (packet.Kind == HostSaveKind.Cancel) hostSave.Cancel(packet.Token);
+    }
 
     public Session(ITransport transport, SessionConfig config)
     {
@@ -175,6 +275,10 @@ public sealed class Session
             HandlePacket(peer, channel, length);
         ProcessPeerLosses();
 
+        hostSave.Tick(now);
+        FlushHostSaveCancels();
+        SendHostSaveNotices();
+
         if (State == SessionState.Connecting)
         {
             if (now - connectStarted > config.ConnectTimeout)
@@ -194,7 +298,7 @@ public sealed class Session
             var c = connections[i];
             if (!c.Established)
                 continue;
-            if (now - c.LastReceived > (c.Loading ? config.LoadingTimeout : config.Timeout))
+            if (!SaveSilenceAllowed(c) && now - c.LastReceived > (c.Loading ? config.LoadingTimeout : config.Timeout))
             {
                 Drop(c, EndReason.TimedOut);
                 continue;
@@ -281,6 +385,9 @@ public sealed class Session
 
         switch (type)
         {
+            case HostSaveMessages.Type:
+                HandleHostSave(c);
+                break;
             case MessageType.Hello when IsHost:
                 HandleHello(peer);
                 break;
@@ -551,6 +658,12 @@ public sealed class Session
         heldBytes = 0;
         pendingLostPeers.Clear();
         holding = false;
+        HostSaveNoticesEnabled = false;
+        hostSave = new HostSaveCoordinator();
+        Array.Clear(hostSavePeers, 0, hostSavePeers.Length);
+        nextHostSaveNotice = 0;
+        Array.Clear(hostSaveCancels, 0, hostSaveCancels.Length);
+        hostSaveCancelToken = 0; hostSaveCancelDeadline = nextHostSaveCancel = 0;
         connections.Clear();
         Array.Clear(players, 0, players.Length);
         State = SessionState.Idle;

@@ -200,6 +200,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     public void OnLevelLoaded()
     {
         campaignDaysReady = false;
+        if (session != null) session.HostSaveNoticesEnabled = false;
         introSkip.Restore(); beginFsm = null;
         if (InMenu)
         {
@@ -229,6 +230,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     {
         if (session == null)
             return;
+        session.HostSaveNoticesEnabled = true;
         if (!session.IsHost)
             DisableSaving();
         else
@@ -305,7 +307,8 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     public string DebugStatus => "menu="+InMenu+" game="+InGame+" saveReady="+saveReady+" saveSent="+saveSent+
         " startingFromHost="+startingFromHost+" pendingClientContinue="+pendingClientContinue+
         " continue="+DescribeMenuFsm(continueCandidate)+" newGame="+DescribeMenuFsm(newGameCandidate)+
-        " begin="+DescribeMenuFsm(beginCandidate)+" introGuard="+introSkip.Bound+" campaign="+campaign.DebugStatus+" dayObserverReady="+campaignDaysReady+" dayObserver="+campaignDays.DebugStatus;
+        " begin="+DescribeMenuFsm(beginCandidate)+" introGuard="+introSkip.Bound+" campaign="+campaign.DebugStatus+" dayObserverReady="+campaignDaysReady+" dayObserver="+campaignDays.DebugStatus+
+        " saveTransition="+(session==null?"none":session.NativeSavePhase.ToString());
     static string DescribeMenuFsm(PlayMakerFSM fsm) => fsm == null ? "missing" :
         fsm.ActiveStateName+"/started="+fsm.Fsm.Started+"/enabled="+fsm.enabled+"/active="+fsm.gameObject.activeInHierarchy;
 
@@ -606,8 +609,15 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     }
     void PollSave(SaveGate gate)
     {
-        if (gate.Readiness == null || gate.Readiness.State != NativeSaveReadiness.Status.Waiting) return;
-        var status = gate.Readiness.Poll(Time.realtimeSinceStartup, () => session != null && session.IsHost && session.State == SessionState.Connected && (NativeSaveReady == null || NativeSaveReady()));
+        if (gate.Readiness == null || gate.Readiness.State != NativeSaveReadiness.Status.Waiting || nativeSavePending) return;
+        // Establish the bounded silence allowance before polling ordinary save
+        // barriers. Some of those callbacks consume their completed token, so no
+        // extra network wait or second poll may be inserted after they succeed.
+        var preparation = session == null ? HostSavePhase.Failed : session.PrepareNativeSave();
+        if (preparation == HostSavePhase.Failed)
+        { CancelSave(gate, "Напарники не подтвердили переход к сохранению. Мир не записан; повторите попытку."); return; }
+        var status = gate.Readiness.Poll(Time.realtimeSinceStartup, () => preparation == HostSavePhase.Ready &&
+            session != null && session.IsHost && session.State == SessionState.Connected && (NativeSaveReady == null || NativeSaveReady()));
         if (status == NativeSaveReadiness.Status.Waiting) return;
         if (status == NativeSaveReadiness.Status.Ready)
         {
@@ -618,6 +628,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     }
     void CancelSave(SaveGate gate, string reason)
     {
+        session?.CancelNativeSave();
         if (gate.Captured)
         {
             if (gate.Body != null) gate.Body.isKinematic = gate.Kinematic;

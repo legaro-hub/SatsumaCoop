@@ -97,7 +97,10 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         public float PendingDelta;
         public bool HasPending;
         public uint SentSequence;
-        public uint GuestSequence;
+        public ushort PendingEpoch;
+        public double NextRetry;
+        public readonly uint[] GuestSequence = new uint[Protocol.MaxPlayers];
+        public readonly Connection[] GuestConnection = new Connection[Protocol.MaxPlayers];
         public uint Revision;
         public uint ReceivedRevision;
         public double NextFull;
@@ -112,6 +115,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     readonly HashSet<uint> ambiguous = new();
     readonly List<Wear> values = new();
     readonly Dictionary<uint, Wear> byValue = new();
+    readonly Dictionary<Connection, bool> savePeers = new();
     Session session;
     NetObject satsuma;
     bool ready;
@@ -119,6 +123,8 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     double nextValues;
     int sendCursor;
     uint repairSequence;
+    uint saveSerial, saveBarrier, guestSaveBarrier;
+    double saveRetry, guestSaveRetry;
     public int RepairsRequested { get; private set; }
     public int RepairsApplied { get; private set; }
     public int Sent { get; private set; }
@@ -164,6 +170,9 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     void Clear()
     {
         ready = false;
+        saveBarrier = guestSaveBarrier = 0;
+        saveRetry = guestSaveRetry = 0;
+        savePeers.Clear();
         natives.Clear();
         byNative.Clear();
         repairSequence = 0;
@@ -428,6 +437,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
             nextValues = session.Now + ValuesInterval;
             UpdateWear();
         }
+        ContinueGuestSave();
     }
 
     public void LateUpdate()
@@ -668,36 +678,161 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
                 value.PendingDelta = delta;
                 value.HasPending = true;
                 value.SentSequence++;
+                if (value.SentSequence == 0) value.SentSequence = 1;
                 value.Last = current;
-                var message = session.BeginMessage(MessageType.DamageValues);
-                message.WriteByte(0);
-                message.WriteUInt(value.Id);
-                message.WriteUInt(value.SentSequence);
-                Writer(value.Anchor, out var epoch);
-                message.Write((uint)epoch, 16);
-                message.WriteFloat(delta);
-                session.Send(session.HostConnection, Channel.Control);
-                Sent++;
+                Writer(value.Anchor, out value.PendingEpoch);
+                value.NextRetry = 0;
             }
+            if (!session.IsHost && value.HasPending && session.Now >= value.NextRetry)
+                SendWearDelta(value);
         }
+    }
+
+    void SendWearDelta(Wear value)
+    {
+        value.NextRetry = session.Now + ValuesInterval;
+        var host = session.HostConnection;
+        if (host == null || !host.Established) return;
+        var message = session.BeginMessage(MessageType.DamageValues);
+        message.WriteByte(0);
+        message.WriteUInt(value.Id);
+        message.WriteUInt(value.SentSequence);
+        message.Write((uint)value.PendingEpoch, 16);
+        message.WriteFloat(value.PendingDelta);
+        if (session.Send(host, Channel.Control)) Sent++;
+    }
+
+    static uint GuestReceipt(Wear value, Connection peer)
+    {
+        if (!ReferenceEquals(value.GuestConnection[peer.Slot], peer))
+        {
+            value.GuestConnection[peer.Slot] = peer;
+            value.GuestSequence[peer.Slot] = 0;
+        }
+        return value.GuestSequence[peer.Slot];
     }
 
     void SendWearTotal(Wear value)
     {
-        var message = session.BeginMessage(MessageType.DamageValues);
-        message.WriteByte(1);
-        message.WriteUInt(value.Id);
-        message.WriteUInt(value.Revision);
-        message.WriteUInt(value.GuestSequence);
-        message.WriteFloat(value.Total);
-        session.Broadcast(Channel.Control);
+        foreach (var peer in session.Connections)
+        {
+            if (!peer.Established || peer.Slot >= Protocol.MaxPlayers) continue;
+            // Sequence numbers belong to a connection, never to the shared part. A
+            // receipt for another guest must not discard this guest's pending wear.
+            var message = session.BeginMessage(MessageType.DamageValues);
+            message.WriteByte(1);
+            message.WriteUInt(value.Id);
+            message.WriteUInt(value.Revision);
+            message.WriteUInt(GuestReceipt(value, peer));
+            message.WriteFloat(value.Total);
+            if (session.Send(peer, Channel.Control)) Sent++;
+        }
         value.NextFull = session.Now + 5;
-        Sent++;
+    }
+
+    bool CurrentSavePeer(Connection peer) => peer != null && peer.Established && !peer.Loading &&
+        peer.Slot < Protocol.MaxPlayers && peer.Slot != session.LocalSlot && session.Connections.Contains(peer) &&
+        session.Players[peer.Slot] != null && session.Players[peer.Slot].Id == peer.Id;
+
+    bool SendSaveBarrier(Connection peer, byte mode, uint token)
+    {
+        if (peer == null || !peer.Established || token == 0) return false;
+        var writer = session.BeginMessage(MessageType.DamageValues);
+        writer.WriteByte(3); writer.WriteByte(1); writer.WriteByte(mode); writer.WriteUInt(token);
+        return !writer.Overflow && session.Send(peer, Channel.Control);
+    }
+
+    bool FlushWearForSave()
+    {
+        // Native wear can change between the normal half-second polling ticks. A
+        // barrier must sample that work and wait for its own canonical receipt.
+        UpdateWear();
+        foreach (var value in values)
+            if (value.HasPending || !Finite(value.Value.Value) || Mathf.Abs(value.Value.Value - value.Last) > WearEpsilon)
+                return false;
+        return true;
+    }
+
+    void ContinueGuestSave()
+    {
+        if (!Active || session.IsHost || guestSaveBarrier == 0 || session.Now < guestSaveRetry) return;
+        guestSaveRetry = session.Now + .25;
+        if (!FlushWearForSave()) return;
+        // The native deltas were applied and acknowledged first. This receipt is
+        // on the same ordered reliable channel; no delta is replayed by the gate.
+        if (SendSaveBarrier(session.HostConnection, 1, guestSaveBarrier)) guestSaveBarrier = 0;
+    }
+
+    void ReadSaveBarrier(Connection from, BitReader reader)
+    {
+        if (!CurrentSavePeer(from) || reader.Overflow || reader.RemainingBits != 48) { Rejected++; return; }
+        var version = reader.ReadByte(); var mode = reader.ReadByte(); var token = reader.ReadUInt();
+        if (version != 1 || mode > 2 || token == 0 || reader.Overflow || reader.RemainingBits != 0) { Rejected++; return; }
+        if (session.IsHost)
+        {
+            if (mode == 1 && token == saveBarrier && savePeers.ContainsKey(from)) savePeers[from] = true;
+            else Rejected++;
+            return;
+        }
+        if (from != session.HostConnection || mode == 1) { Rejected++; return; }
+        if (mode == 2)
+        {
+            if (guestSaveBarrier == token) { guestSaveBarrier = 0; guestSaveRetry = 0; }
+            return;
+        }
+        if (guestSaveBarrier != token) { guestSaveBarrier = token; guestSaveRetry = 0; }
+        ContinueGuestSave();
+    }
+
+    public bool PrepareNativeSave()
+    {
+        if (session == null || session.State != SessionState.Connected) return true;
+        if (!session.IsHost || !ready || !FlushWearForSave()) return false;
+        bool started = saveBarrier == 0;
+        if (started)
+        {
+            saveSerial++; if (saveSerial == 0) saveSerial++;
+            saveBarrier = saveSerial; saveRetry = 0; savePeers.Clear();
+        }
+        var removed = new List<Connection>();
+        foreach (var peer in savePeers.Keys) if (!CurrentSavePeer(peer)) removed.Add(peer);
+        foreach (var peer in removed) savePeers.Remove(peer);
+        bool joined = false;
+        foreach (var peer in session.Connections)
+            if (CurrentSavePeer(peer) && !savePeers.ContainsKey(peer)) { savePeers.Add(peer, false); joined = true; }
+        if (joined && !started)
+        {
+            // A new connection in a reused slot must answer a new token. An ACK
+            // addressed to the departed instance cannot authorize this save.
+            saveSerial++; if (saveSerial == 0) saveSerial++;
+            saveBarrier = saveSerial; saveRetry = 0;
+            foreach (var peer in session.Connections) if (savePeers.ContainsKey(peer)) savePeers[peer] = false;
+        }
+        bool complete = true;
+        foreach (var pair in savePeers) if (!pair.Value) complete = false;
+        if (!complete && session.Now >= saveRetry)
+        {
+            saveRetry = session.Now + .25;
+            foreach (var pair in savePeers) if (!pair.Value) SendSaveBarrier(pair.Key, 0, saveBarrier);
+        }
+        // Keep a completed attempt latched while neighboring asynchronous save
+        // gates settle. The native save boundary or cancellation clears it.
+        return complete;
+    }
+
+    public void CancelSavePreparation()
+    {
+        if (session != null && session.IsHost && saveBarrier != 0)
+            foreach (var peer in savePeers.Keys) if (CurrentSavePeer(peer)) SendSaveBarrier(peer, 2, saveBarrier);
+        saveBarrier = guestSaveBarrier = 0;
+        saveRetry = guestSaveRetry = 0;
+        savePeers.Clear();
     }
 
     void ReadWear(Connection from, BitReader reader)
     {
         var kind = reader.ReadByte();
+        if (kind == 3) { ReadSaveBarrier(from, reader); return; }
         var id = reader.ReadUInt();
         var sequence = reader.ReadUInt();
         if (kind == 2) { ReadRepair(from, reader, id, sequence); return; }
@@ -707,20 +842,21 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
             var epoch = (ushort)reader.Read(16);
             var delta = reader.ReadFloat();
             var owner = Writer(value.Anchor, out var ownerEpoch);
-            if (reader.Overflow || !Finite(delta) || Mathf.Abs(delta) > value.MaxDelta || sequence == 0 || from.Slot == session.LocalSlot)
+            if (reader.Overflow || !Finite(delta) || Mathf.Abs(delta) > value.MaxDelta || sequence == 0 ||
+                from.Slot == session.LocalSlot || from.Slot >= Protocol.MaxPlayers || !session.Connections.Contains(from))
             { Rejected++; return; }
-            if (sequence <= value.GuestSequence)
+            if (sequence <= GuestReceipt(value, from))
             { SendWearTotal(value); return; }
             if (epoch != ownerEpoch || !MayChange(value, delta, from.Slot == owner))
             {
                 // A handover can overtake an in-flight delta. Acknowledge rejection as well, so
                 // the former writer can discard that pending delta and keep sending future repairs.
-                value.GuestSequence = sequence;
+                value.GuestSequence[from.Slot] = sequence;
                 Rejected++;
                 SendWearTotal(value);
                 return;
             }
-            value.GuestSequence = sequence;
+            value.GuestSequence[from.Slot] = sequence;
             // Include an unsampled host repair before committing the guest's wear delta.
             var local = value.Value.Value - value.Last;
             if (Finite(local) && MayChange(value, local, owner == session.LocalSlot)) value.Total += local;

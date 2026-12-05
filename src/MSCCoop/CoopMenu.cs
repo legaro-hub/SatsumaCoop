@@ -48,7 +48,7 @@ sealed class CoopMenu(NetRunner runner)
     readonly System.Collections.Generic.Dictionary<Collider, bool> nativeButtons = new();
     Vector2 hubScroll;
     bool showConnection, freshSummer;
-        Font font;
+    Font font;
 
     public void Update()
     {
@@ -520,7 +520,7 @@ sealed class CoopMenu(NetRunner runner)
         GUI.skin.settings.cursorColor = oldCursor; GUI.skin.settings.selectionColor = oldSelection;
         if(runner.Notice.Length>0)
         {
-            var noticeRect=showConnection?new Rect(60,170,virtualWidth-120,55):new Rect(60,450,virtualWidth-355,55);
+            var noticeRect=showConnection?new Rect(60,106,virtualWidth-120,54):new Rect(60,450,virtualWidth-355,55);
             GUI.Label(noticeRect,runner.Notice,notice);
         }
         GUI.skin.button=oldButton;GUI.skin.label=oldLabel;GUI.skin.textField=oldField;GUI.enabled=oldEnabled;
@@ -610,16 +610,28 @@ sealed class CoopMenu(NetRunner runner)
 
     void DrawConnectionDrawer(float width)
     {
-        float drawerWidth=Mathf.Min(780,width-100);
-        var area=new Rect((width-drawerWidth)*.5f,235,drawerWidth,450);
-        GUI.Label(new Rect(area.x+24,area.y+16,drawerWidth-175,40),"НАСТРОЙКИ",menuTitle);
-        if(GUI.Button(new Rect(area.xMax-133,area.y+21,110,35),"ЗАКРЫТЬ",connectionButton))showConnection=false;
-        GUILayout.BeginArea(new Rect(area.x+25,area.y+72,drawerWidth-50,350));
+        const float inset=24, gap=16;
+        float drawerWidth=Mathf.Min(880,width-96);
+        var area=new Rect((width-drawerWidth)*.5f,170,drawerWidth,514);
+        float innerWidth=drawerWidth-inset*2;
+        GUI.Label(new Rect(area.x+inset,area.y+8,innerWidth-144,42),"НАСТРОЙКИ ЛОББИ",menuTitle);
+        if(GUI.Button(new Rect(area.xMax-inset-128,area.y+10,128,40),"ЗАКРЫТЬ",lobbyButton))showConnection=false;
+        float bodyY=area.y+64;
+        if(!runner.Active)
+        {
+            float tabWidth=(innerWidth-gap)*.5f;
+            if(GUI.Button(new Rect(area.x+inset,bodyY,tabWidth,42),"STEAM",connectionMode==0?summerSelected:summerOption))
+            {connectionMode=0;hubScroll=Vector2.zero;}
+            if(GUI.Button(new Rect(area.x+inset+tabWidth+gap,bodyY,tabWidth,42),"IP / LAN",connectionMode==1?summerSelected:summerOption))
+            {connectionMode=1;hubScroll=Vector2.zero;}
+            bodyY+=58;
+        }
+        GUILayout.BeginArea(new Rect(area.x+inset,bodyY,innerWidth,area.yMax-bodyY-16));
         hubScroll=GUILayout.BeginScrollView(hubScroll,GUIStyle.none);
         if(runner.Active)
         {
             GUILayout.Label(runner.ConnectionInfo,connectionHint);
-            GUILayout.Space(10);
+            GUILayout.Space(16);
             if(runner.Session.IsHost)
             {
                 if(runner.Lobby!=null&&runner.Lobby.Current!=0)DrawMenuInvites();
@@ -637,13 +649,8 @@ sealed class CoopMenu(NetRunner runner)
         }
         else
         {
-            GUILayout.BeginHorizontal();
-            if(GUILayout.Button(connectionMode==0?"STEAM  •":"STEAM",connectionButton,GUILayout.Width(160),GUILayout.Height(38))){connectionMode=0;hubScroll=Vector2.zero;}
-            if(GUILayout.Button(connectionMode==1?"IP / LAN  •":"IP / LAN",connectionButton,GUILayout.Width(180),GUILayout.Height(38))){connectionMode=1;hubScroll=Vector2.zero;}
-            GUILayout.EndHorizontal();
-            GUILayout.Space(12);
             DrawCampaignField(true);
-            GUILayout.Space(8);
+            GUILayout.Space(16);
             if(connectionMode==0)DrawMenuSteam();else DrawMenuIp();
         }
         GUILayout.EndScrollView();GUILayout.EndArea();
@@ -664,10 +671,11 @@ sealed class CoopMenu(NetRunner runner)
         if(lobby.FriendLobbies.Count==0)GUILayout.Label("Пока нет открытых лобби. Дождитесь приглашения друга или создайте своё.",connectionHint);
         foreach(var listing in lobby.FriendLobbies)
         {
-            GUILayout.Space(6);GUILayout.BeginHorizontal();
-            GUILayout.Label((string.IsNullOrEmpty(listing.Title)?"Название не указано":listing.Title)+"   "+listing.Members+" / "+listing.Limit+"\nХозяин: "+listing.Host,menuSmall);
+            GUILayout.Space(8);GUILayout.BeginHorizontal();
+            GUILayout.Label((string.IsNullOrEmpty(listing.Title)?"Название не указано":listing.Title)+"   "+listing.Members+" / "+listing.Limit+"\nХозяин: "+listing.Host,menuSmall,GUILayout.MinHeight(44),GUILayout.ExpandWidth(true));
+            GUILayout.Space(16);
             GUI.enabled=enabled&&listing.Compatible&&!lobby.Pending;
-            if(GUILayout.Button(listing.Compatible?"ВОЙТИ":"ДРУГАЯ ВЕРСИЯ",connectionButton,GUILayout.Width(170),GUILayout.Height(34))){var id=listing.Id;pending=()=>{ApplyName();runner.JoinSteam(id);};}
+            if(GUILayout.Button(listing.Compatible?"ВОЙТИ":"ДРУГАЯ ВЕРСИЯ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44))){var id=listing.Id;pending=()=>{ApplyName();runner.JoinSteam(id);};}
             GUI.enabled=enabled;GUILayout.EndHorizontal();
         }
     }
@@ -682,22 +690,26 @@ sealed class CoopMenu(NetRunner runner)
         bool enabled=GUI.enabled;
         foreach(var friend in lobby.OnlineFriends)
         {
-            GUILayout.Space(5);GUILayout.BeginHorizontal();GUILayout.Label(friend.Value,menuSmall);
+            GUILayout.Space(8);GUILayout.BeginHorizontal();GUILayout.Label(friend.Value,menuSmall,GUILayout.Height(44),GUILayout.ExpandWidth(true));
+            GUILayout.Space(16);
             bool sent=invited.Contains(friend.Key);GUI.enabled=enabled&&!sent;
-            if(GUILayout.Button(sent?"ПРИГЛАШЁН":"ПРИГЛАСИТЬ",connectionButton,GUILayout.Width(170),GUILayout.Height(34))){var id=friend.Key;pending=()=>{if(lobby.TryInviteFriend(id))invited.Add(id);};}
+            if(GUILayout.Button(sent?"ПРИГЛАШЁН":"ПРИГЛАСИТЬ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44))){var id=friend.Key;pending=()=>{if(lobby.TryInviteFriend(id))invited.Add(id);};}
             GUI.enabled=enabled;GUILayout.EndHorizontal();
         }
     }
 
     void DrawMenuIp()
     {
-        GUILayout.BeginHorizontal();GUILayout.Label("ПОРТ TCP / UDP",connectionHint,GUILayout.Width(180));
-        port=GUILayout.TextField(port,5,menuField,GUILayout.Width(140),GUILayout.Height(38));GUILayout.EndHorizontal();
-        if(GUILayout.Button("СОЗДАТЬ ИГРУ ПО IP",connectionButton,GUILayout.Height(40)))pending=Host;
-        GUILayout.Space(18);GUILayout.Label("IP ХОЗЯИНА",connectionHint);
-        GUILayout.BeginHorizontal();address=GUILayout.TextField(address,45,menuField,GUILayout.Height(40));
-        if(GUILayout.Button("ПОДКЛЮЧИТЬСЯ",connectionButton,GUILayout.Width(190),GUILayout.Height(40)))pending=Join;
-        GUILayout.EndHorizontal();GUILayout.Space(15);
+        GUILayout.BeginHorizontal();GUILayout.Label("ПОРТ TCP / UDP",connectionHint,GUILayout.Width(180),GUILayout.Height(44));
+        port=GUILayout.TextField(port,5,menuField,GUILayout.Height(44),GUILayout.ExpandWidth(true));
+        GUILayout.Space(16);
+        if(GUILayout.Button("СОЗДАТЬ ИГРУ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44)))pending=Host;
+        GUILayout.EndHorizontal();
+        GUILayout.Space(16);GUILayout.Label("IP ХОЗЯИНА",connectionHint);
+        GUILayout.BeginHorizontal();address=GUILayout.TextField(address,45,menuField,GUILayout.Height(44),GUILayout.ExpandWidth(true));
+        GUILayout.Space(16);
+        if(GUILayout.Button("ПОДКЛЮЧИТЬСЯ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44)))pending=Join;
+        GUILayout.EndHorizontal();GUILayout.Space(16);
         GUILayout.Label("Для одной сети или VPN укажите IPv4 хозяина. У всех должен быть одинаковый порт. Для внешнего IP нужны доступные TCP и UDP у хозяина.",connectionHint);
     }
 

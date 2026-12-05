@@ -247,8 +247,8 @@ sealed class NetRunner : MonoBehaviour
         };
         string testSaveRoot = null;
         flow = new GameFlow(clientSaveDir, Path.Combine(dataDir, "save-backups"), testSaveRoot);
-        flow.BeforeHostSave += () => cards?.PrepareForSave();
-        flow.NativeSaveReady = () => payments.PrepareNativeSave() && septic.PrepareNativeSave() && thermal.PrepareNativeSave() && shared.PrepareNativeSave() && odometers.PrepareNativeSave() && fsms.PrepareNativeAssemblySave() && (cards == null || cards.ReadyToSave()) && objects.PrepareNativeVehicleSave() && (spawns == null || spawns.PrepareNativePurchaseSave()) && (items == null || items.PrepareNativeSave());
+        flow.BeforeHostSave += () => { cards?.PrepareForSave(); damage?.CancelSavePreparation(); };
+        flow.NativeSaveReady = () => payments.PrepareNativeSave() && septic.PrepareNativeSave() && thermal.PrepareNativeSave() && shared.PrepareNativeSave() && odometers.PrepareNativeSave() && fsms.PrepareNativeAssemblySave() && (cards == null || cards.ReadyToSave()) && objects.PrepareNativeVehicleSave() && (spawns == null || spawns.PrepareNativePurchaseSave()) && (items == null || items.PrepareNativeSave()) && (damage == null || damage.PrepareNativeSave());
         flow.SaveFailed = ShowNotice;
         positions = new PlayerPositionSync(players, flow, dataDir) { ExitTransport = ExitTransport, IsLocallyDead = () => death.LocalDead };
         money = new MoneySync(flow, positions, Path.Combine(dataDir, "wallets"));
@@ -263,7 +263,7 @@ sealed class NetRunner : MonoBehaviour
         cards.StressPenalty += companyStress.AddPubLoss;
         recovery = new ItemRecovery(objects);
         vehicleKeys = new VehicleKeySync(objects.Registry,players,positions,flow,dataDir);
-        flow.SaveFailed += _ => { cards?.CancelSavePreparation(); money?.CancelSavePreparation(); vehicleKeys?.CancelSavePreparation(); septic?.CancelSavePreparation(); items?.CancelSavePreparation(); };
+        flow.SaveFailed += _ => { cards?.CancelSavePreparation(); money?.CancelSavePreparation(); vehicleKeys?.CancelSavePreparation(); septic?.CancelSavePreparation(); items?.CancelSavePreparation(); damage?.CancelSavePreparation(); };
         death.ExitTransport = ExitTransport;
         flow.OnLevelLoaded();
         menu = new CoopMenu(this);
