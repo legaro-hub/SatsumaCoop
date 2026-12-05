@@ -23,6 +23,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     const double ValuesInterval = .5;
     const float WearEpsilon = .00001f;
     const int MeshBudget = 4;
+    const int MaxSeedValues = 128;
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     static readonly Color32[] NoColors = new Color32[0];
     static readonly BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -104,6 +105,23 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         public uint Revision;
         public uint ReceivedRevision;
         public double NextFull;
+        public NetObject FrozenObject;
+        public Connection FrozenHost;
+        public ushort FrozenEpoch;
+        public float FrozenTail;
+    }
+
+    struct SeedValue { public uint Id, Revision, Receipt; public float Total; }
+    sealed class WearSeed
+    {
+        public NetObject Object;
+        public byte Actor;
+        public ushort Epoch;
+        public uint Token;
+        public Connection Peer;
+        public bool Acknowledged;
+        public double Retry;
+        public readonly List<SeedValue> Values = new();
     }
 
     readonly List<Native> natives = new();
@@ -116,6 +134,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     readonly List<Wear> values = new();
     readonly Dictionary<uint, Wear> byValue = new();
     readonly Dictionary<Connection, bool> savePeers = new();
+    readonly Dictionary<uint, WearSeed> wearSeeds = new();
     Session session;
     NetObject satsuma;
     bool ready;
@@ -124,6 +143,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     int sendCursor;
     uint repairSequence;
     uint saveSerial, saveBarrier, guestSaveBarrier;
+    uint seedSerial;
     double saveRetry, guestSaveRetry;
     public int RepairsRequested { get; private set; }
     public int RepairsApplied { get; private set; }
@@ -145,9 +165,15 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     public void Attach(Session value)
     {
         if (session != null)
+        {
             session.MessageReceived -= OnMessage;
+            objects.PhysicsWriterFreezing -= Freezing;
+            objects.PhysicsWriterPreparing -= Preparing;
+        }
         session = value;
         session.MessageReceived += OnMessage;
+        objects.PhysicsWriterFreezing += Freezing;
+        objects.PhysicsWriterPreparing += Preparing;
         Sent = Applied = VerticesApplied = ValuesApplied = Rejected = Unsupported = 0;
         nextScan = nextValues = 0;
     }
@@ -156,6 +182,8 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     {
         if (session != null)
             session.MessageReceived -= OnMessage;
+        objects.PhysicsWriterFreezing -= Freezing;
+        objects.PhysicsWriterPreparing -= Preparing;
         RestoreNatives();
         session = null;
         Clear();
@@ -173,6 +201,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         saveBarrier = guestSaveBarrier = 0;
         saveRetry = guestSaveRetry = 0;
         savePeers.Clear();
+        wearSeeds.Clear();
         natives.Clear();
         byNative.Clear();
         repairSequence = 0;
@@ -438,6 +467,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
             UpdateWear();
         }
         ContinueGuestSave();
+        ContinueHandoff();
     }
 
     public void LateUpdate()
@@ -653,39 +683,43 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     void UpdateWear()
     {
         foreach (var value in values)
+            UpdateWearValue(value);
+    }
+
+    void UpdateWearValue(Wear value)
+    {
+        if (value.FrozenObject != null) { ContinueFrozenWear(value); return; }
+        var current = value.Value.Value;
+        if (!Finite(current)) { value.Value.Value = value.Last; Rejected++; return; }
+        current = ClampWear(value, current);
+        value.Value.Value = current;
+        var delta = current - value.Last;
+        if (!MayChange(value, delta, LocalWriter(value.Anchor))) { value.Value.Value = value.Last; delta = 0; }
+        if (session.IsHost)
         {
-            var current = value.Value.Value;
-            if (!Finite(current)) { value.Value.Value = value.Last; Rejected++; continue; }
-            current = ClampWear(value, current);
-            value.Value.Value = current;
-            var delta = current - value.Last;
-            if (!MayChange(value, delta, LocalWriter(value.Anchor))) { value.Value.Value = value.Last; delta = 0; }
-            if (session.IsHost)
+            if (Mathf.Abs(delta) > WearEpsilon)
             {
-                if (Mathf.Abs(delta) > WearEpsilon)
-                {
-                    value.Total = ClampWear(value, value.Total + delta);
-                    value.Value.Value = value.Last = value.Total;
-                    value.Revision++;
-                    SendWearTotal(value);
-                }
-                else if (session.Now >= value.NextFull)
-                    SendWearTotal(value);
+                value.Total = ClampWear(value, value.Total + delta);
+                value.Value.Value = value.Last = value.Total;
+                value.Revision++;
+                SendWearTotal(value);
             }
-            else if (!value.HasPending && Mathf.Abs(delta) > WearEpsilon)
-            {
-                if (Mathf.Abs(delta) > value.MaxDelta) { value.Value.Value = value.Last; Rejected++; continue; }
-                value.PendingDelta = delta;
-                value.HasPending = true;
-                value.SentSequence++;
-                if (value.SentSequence == 0) value.SentSequence = 1;
-                value.Last = current;
-                Writer(value.Anchor, out value.PendingEpoch);
-                value.NextRetry = 0;
-            }
-            if (!session.IsHost && value.HasPending && session.Now >= value.NextRetry)
-                SendWearDelta(value);
+            else if (session.Now >= value.NextFull)
+                SendWearTotal(value);
         }
+        else if (!value.HasPending && Mathf.Abs(delta) > WearEpsilon)
+        {
+            if (Mathf.Abs(delta) > value.MaxDelta) { value.Value.Value = value.Last; Rejected++; return; }
+            value.PendingDelta = delta;
+            value.HasPending = true;
+            value.SentSequence++;
+            if (value.SentSequence == 0) value.SentSequence = 1;
+            value.Last = current;
+            Writer(value.Anchor, out value.PendingEpoch);
+            value.NextRetry = 0;
+        }
+        if (!session.IsHost && value.HasPending && session.Now >= value.NextRetry)
+            SendWearDelta(value);
     }
 
     void SendWearDelta(Wear value)
@@ -730,6 +764,230 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         value.NextFull = session.Now + 5;
     }
 
+
+    static NetObject WearRoot(NetObject anchor)
+    {
+        int depth = 0;
+        while (anchor?.AttachedTo != null && depth++ < 16) anchor = anchor.AttachedTo;
+        return anchor;
+    }
+
+    bool HasWear(NetObject obj)
+    {
+        if (obj == null) return false;
+        foreach (var value in values) if (WearRoot(value.Anchor) == obj) return true;
+        return false;
+    }
+
+    static void ClearFrozenWear(Wear value)
+    {
+        value.FrozenObject = null; value.FrozenHost = null; value.FrozenEpoch = 0; value.FrozenTail = 0;
+    }
+
+    void ContinueFrozenWear(Wear value)
+    {
+        if (value.FrozenObject == null || session.IsHost) return;
+        if (value.FrozenHost != session.HostConnection || !CurrentSavePeer(value.FrozenHost)) return;
+        if (!value.HasPending && Mathf.Abs(value.FrozenTail) > WearEpsilon)
+        {
+            // One outstanding delta plus one immutable tail is the entire journal.
+            // Never recapture replica floats after the solver was frozen.
+            var delta = value.FrozenTail; value.FrozenTail = 0;
+            value.PendingDelta = delta; value.HasPending = true;
+            value.SentSequence++; if (value.SentSequence == 0) value.SentSequence = 1;
+            value.PendingEpoch = value.FrozenEpoch; value.NextRetry = 0;
+            var unsent = value.Value.Value - value.Last;
+            if (!Finite(unsent) || !MayChange(value, unsent, false)) unsent = 0;
+            value.Last += delta; value.Value.Value = value.Last + unsent;
+        }
+        if (value.HasPending && session.Now >= value.NextRetry) SendWearDelta(value);
+        if (!value.HasPending && Mathf.Abs(value.FrozenTail) <= WearEpsilon)
+        {
+            var actor = Writer(value.Anchor, out var epoch);
+            if (actor != session.LocalSlot || epoch != value.FrozenEpoch) ClearFrozenWear(value);
+        }
+    }
+
+    void Freezing(NetObject obj)
+    {
+        if (!Active || obj == null) return;
+        foreach (var value in values)
+        {
+            if (WearRoot(value.Anchor) != obj || !LocalWriter(value.Anchor)) continue;
+            UpdateWearValue(value);
+            if (session.IsHost || value.FrozenObject != null) continue;
+            var tail = value.Value.Value - value.Last;
+            if (!Finite(tail) || Mathf.Abs(tail) > value.MaxDelta) { Rejected++; value.Value.Value = value.Last; tail = 0; }
+            value.FrozenObject = obj; value.FrozenHost = session.HostConnection;
+            Writer(value.Anchor, out value.FrozenEpoch); value.FrozenTail = tail;
+            // The immutable journal now owns this tail. Remove it from the
+            // native scratch value so an incoming total cannot preserve the
+            // same positive repair a second time as newly unsent work.
+            value.Value.Value = value.Last;
+        }
+    }
+
+    public bool IsPhysicsWriterFreezeReady(NetObject obj)
+    {
+        if (!HasWear(obj)) return true;
+        if (!Active) return false;
+        foreach (var value in values)
+        {
+            if (value.FrozenObject != obj && WearRoot(value.Anchor) != obj) continue;
+            if (value.FrozenObject == obj) ContinueFrozenWear(value);
+            else UpdateWearValue(value); // A non-owner may have a legitimate repair awaiting its receipt.
+            if (value.HasPending || Mathf.Abs(value.FrozenTail) > WearEpsilon) return false;
+        }
+        return true;
+    }
+
+    public bool IsPhysicsWriterDependencyReady(NetObject obj)
+    {
+        if (!HasWear(obj)) return true;
+        if (!Active) return false;
+        if (objects.EffectivePhysicsWriter(obj) != session.LocalSlot) return false;
+        if (session.IsHost) return true; // The host owns the canonical additive ledger.
+        if (!wearSeeds.TryGetValue(obj.Id, out var seed) || seed.Peer != session.HostConnection ||
+            !CurrentSavePeer(seed.Peer) || seed.Actor != session.LocalSlot || seed.Epoch != obj.Owner.Seq) return false;
+        foreach (var value in values)
+            if (value.FrozenObject == obj && (value.HasPending || Mathf.Abs(value.FrozenTail) > WearEpsilon)) return false;
+        return true;
+    }
+
+    void Preparing(NetObject obj, byte actor, ushort epoch)
+    {
+        if (!Active || !HasWear(obj)) return;
+        if (actor == Ownership.NoOwner) actor = 0;
+        if (session.IsHost)
+        {
+            if (wearSeeds.TryGetValue(obj.Id, out var same) && same.Actor == actor && same.Epoch == epoch) return;
+            var seed = new WearSeed { Object = obj, Actor = actor, Epoch = epoch };
+            seedSerial++; if (seedSerial == 0) seedSerial++;
+            seed.Token = seedSerial;
+            if (actor != session.LocalSlot)
+                foreach (var peer in session.Connections) if (CurrentSavePeer(peer) && peer.Slot == actor) { seed.Peer = peer; break; }
+            foreach (var value in values)
+                if (WearRoot(value.Anchor) == obj)
+                {
+                    if (seed.Values.Count == MaxSeedValues) { Rejected++; return; }
+                    seed.Values.Add(new SeedValue { Id = value.Id, Revision = value.Revision,
+                        Receipt = seed.Peer == null ? 0 : GuestReceipt(value, seed.Peer), Total = value.Total });
+                }
+            wearSeeds[obj.Id] = seed;
+            if (seed.Peer != null) SendWearSeed(seed);
+        }
+        else
+            foreach (var value in values)
+                if (value.FrozenObject == obj && !value.HasPending && Mathf.Abs(value.FrozenTail) <= WearEpsilon) ClearFrozenWear(value);
+    }
+
+    bool SendWearSeed(WearSeed seed)
+    {
+        seed.Retry = session.Now + .25;
+        if (!CurrentSavePeer(seed.Peer)) return false;
+        var writer = session.BeginMessage(MessageType.DamageValues);
+        writer.WriteByte(4); writer.WriteByte(1); writer.WriteUInt(seed.Object.Id); writer.WriteByte(seed.Actor);
+        writer.Write(seed.Epoch, 16); writer.WriteUInt(seed.Token); writer.WriteByte((byte)seed.Values.Count);
+        foreach (var value in seed.Values)
+        { writer.WriteUInt(value.Id); writer.WriteUInt(value.Revision); writer.WriteUInt(value.Receipt); writer.WriteFloat(value.Total); }
+        return !writer.Overflow && session.Send(seed.Peer, Channel.Control);
+    }
+
+    bool SendWearSeedReceipt(WearSeed seed)
+    {
+        seed.Retry = session.Now + .25;
+        if (!CurrentSavePeer(seed.Peer)) return false;
+        var writer = session.BeginMessage(MessageType.DamageValues);
+        writer.WriteByte(5); writer.WriteByte(1); writer.WriteUInt(seed.Object.Id); writer.WriteUInt(seed.Token);
+        writer.WriteByte(seed.Actor); writer.Write(seed.Epoch, 16);
+        return !writer.Overflow && session.Send(seed.Peer, Channel.Control);
+    }
+
+    static bool SameSeed(WearSeed a, WearSeed b)
+    {
+        if (a.Actor != b.Actor || a.Epoch != b.Epoch || a.Values.Count != b.Values.Count) return false;
+        for (int i = 0; i < a.Values.Count; i++)
+        {
+            var x = a.Values[i]; var y = b.Values[i];
+            if (x.Id != y.Id || x.Revision != y.Revision || x.Receipt != y.Receipt || x.Total != y.Total) return false;
+        }
+        return true;
+    }
+
+    void ReadWearSeed(Connection from, BitReader reader)
+    {
+        if (session.IsHost || from != session.HostConnection || !CurrentSavePeer(from)) { Rejected++; return; }
+        var version = reader.ReadByte(); var id = reader.ReadUInt(); var actor = reader.ReadByte();
+        var epoch = (ushort)reader.Read(16); var token = reader.ReadUInt(); int count = reader.ReadByte();
+        var obj = registry.Find(id);
+        if (reader.Overflow || version != 1 || actor != session.LocalSlot || token == 0 || count == 0 || count > MaxSeedValues ||
+            reader.RemainingBits != count * 128 || obj == null || !HasWear(obj) ||
+            epoch != obj.Owner.Seq && !Seq.IsNewer(epoch, obj.Owner.Seq) ||
+            epoch == obj.Owner.Seq && objects.EffectivePhysicsWriter(obj) != actor) { Rejected++; return; }
+        var seed = new WearSeed { Object = obj, Actor = actor, Epoch = epoch, Token = token, Peer = from };
+        var seen = new HashSet<uint>();
+        foreach (var value in values) if (WearRoot(value.Anchor) == obj) seen.Add(value.Id);
+        if (seen.Count != count) { Rejected++; return; }
+        for (int i = 0; i < count; i++)
+        {
+            var value = new SeedValue { Id = reader.ReadUInt(), Revision = reader.ReadUInt(), Receipt = reader.ReadUInt(), Total = reader.ReadFloat() };
+            if (reader.Overflow || !seen.Remove(value.Id) || !byValue.TryGetValue(value.Id, out var native) ||
+                !Finite(value.Total) || value.Total < native.Min || value.Total > native.Max) { Rejected++; return; }
+            seed.Values.Add(value);
+        }
+        if (reader.Overflow || reader.RemainingBits != 0 || seen.Count != 0) { Rejected++; return; }
+        if (wearSeeds.TryGetValue(id, out var previous))
+        {
+            if (previous.Peer != from || previous.Token == token && !SameSeed(previous, seed) ||
+                previous.Token != token && unchecked((int)(token - previous.Token)) <= 0) { Rejected++; return; }
+            if (previous.Token == token) { previous.Acknowledged = SendWearSeedReceipt(previous); return; }
+        }
+        // A newer ordinary host total may overtake a retried seed. Keep that
+        // newer canonical value; the authenticated seed still proves this epoch.
+        foreach (var value in seed.Values)
+        {
+            var native = byValue[value.Id];
+            if (value.Revision >= native.ReceivedRevision) ApplyWearTotal(native, value.Revision, value.Receipt, value.Total);
+        }
+        wearSeeds[id] = seed; seed.Acknowledged = SendWearSeedReceipt(seed);
+    }
+
+    void ReadWearSeedReceipt(Connection from, BitReader reader)
+    {
+        if (!session.IsHost || !CurrentSavePeer(from) || reader.RemainingBits != 96) { Rejected++; return; }
+        var version = reader.ReadByte(); var id = reader.ReadUInt(); var token = reader.ReadUInt();
+        var actor = reader.ReadByte(); var epoch = (ushort)reader.Read(16);
+        if (reader.Overflow || version != 1 || token == 0 || !wearSeeds.TryGetValue(id, out var seed) ||
+            seed.Peer != from || seed.Token != token || seed.Actor != actor || actor != from.Slot || seed.Epoch != epoch)
+        { Rejected++; return; }
+        seed.Acknowledged = true;
+    }
+
+    void ContinueHandoff()
+    {
+        foreach (var value in values) if (value.FrozenObject != null) ContinueFrozenWear(value);
+        foreach (var seed in wearSeeds.Values)
+        {
+            if (seed.Acknowledged || seed.Peer == null || session.Now < seed.Retry) continue;
+            if (session.IsHost)
+            {
+                if (seed.Object.Owner.Seq == seed.Epoch && objects.EffectivePhysicsWriter(seed.Object) == seed.Actor) SendWearSeed(seed);
+            }
+            else if (seed.Peer == session.HostConnection) seed.Acknowledged = SendWearSeedReceipt(seed);
+        }
+    }
+
+    void ApplyWearTotal(Wear value, uint revision, uint acknowledgement, float total)
+    {
+        var unsent = value.Value.Value - value.Last;
+        if (!Finite(unsent) || !MayChange(value, unsent, LocalWriter(value.Anchor))) unsent = 0;
+        if (value.HasPending && acknowledgement >= value.SentSequence)
+        { value.HasPending = false; value.PendingDelta = 0; }
+        value.Total = total; value.ReceivedRevision = revision;
+        value.Last = total + (value.HasPending ? value.PendingDelta : 0);
+        value.Value.Value = value.Last + unsent; ValuesApplied++;
+    }
+
     bool CurrentSavePeer(Connection peer) => peer != null && peer.Established && !peer.Loading &&
         peer.Slot < Protocol.MaxPlayers && peer.Slot != session.LocalSlot && session.Connections.Contains(peer) &&
         session.Players[peer.Slot] != null && session.Players[peer.Slot].Id == peer.Id;
@@ -748,7 +1006,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
         // barrier must sample that work and wait for its own canonical receipt.
         UpdateWear();
         foreach (var value in values)
-            if (value.HasPending || !Finite(value.Value.Value) || Mathf.Abs(value.Value.Value - value.Last) > WearEpsilon)
+            if (value.HasPending || Mathf.Abs(value.FrozenTail) > WearEpsilon || !Finite(value.Value.Value) || Mathf.Abs(value.Value.Value - value.Last) > WearEpsilon)
                 return false;
         return true;
     }
@@ -833,6 +1091,8 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
     {
         var kind = reader.ReadByte();
         if (kind == 3) { ReadSaveBarrier(from, reader); return; }
+        if (kind == 4) { ReadWearSeed(from, reader); return; }
+        if (kind == 5) { ReadWearSeedReceipt(from, reader); return; }
         var id = reader.ReadUInt();
         var sequence = reader.ReadUInt();
         if (kind == 2) { ReadRepair(from, reader, id, sequence); return; }
@@ -872,18 +1132,7 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
             var total = reader.ReadFloat();
             if (reader.Overflow || !Finite(total) || total < value.Min || total > value.Max || sequence < value.ReceivedRevision)
             { Rejected++; return; }
-            var unsent = value.Value.Value - value.Last;
-            if (!Finite(unsent) || !MayChange(value, unsent, LocalWriter(value.Anchor))) unsent = 0;
-            if (value.HasPending && acknowledgement >= value.SentSequence)
-            {
-                value.HasPending = false;
-                value.PendingDelta = 0;
-            }
-            value.Total = total;
-            value.ReceivedRevision = sequence;
-            value.Last = total + (value.HasPending ? value.PendingDelta : 0);
-            value.Value.Value = value.Last + unsent;
-            ValuesApplied++;
+            ApplyWearTotal(value, sequence, acknowledgement, total);
         }
         else Rejected++;
     }
@@ -981,6 +1230,11 @@ sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
                 surface.Last.Length + "\thash=" + MeshHash(surface.Last, surface.LastColors).ToString("x8") + "\t" + sumX.ToString("R", Inv) + "\t" + sumY.ToString("R", Inv) + "\t" + sumZ.ToString("R", Inv) + "\t" + surface.Key);
         }
         foreach (var value in values)
-            writer.WriteLine("W\t" + value.Id.ToString("x8") + "\t" + value.Value.Value.ToString("R", Inv) + "\t" + value.Key);
+            writer.WriteLine("W\t" + value.Id.ToString("x8") + "\t" + value.Value.Value.ToString("R", Inv) + "\t" + value.Key +
+                "\tpending=" + value.HasPending + ":" + value.SentSequence + ":" + value.PendingEpoch + ":" + value.PendingDelta.ToString("R", Inv) +
+                "\tfrozen=" + (value.FrozenObject == null ? 0 : value.FrozenObject.Id) + ":" + value.FrozenEpoch + ":" + value.FrozenTail.ToString("R", Inv));
+        foreach (var seed in wearSeeds.Values)
+            writer.WriteLine("WS\t" + seed.Object.Id.ToString("x8") + "\tactor=" + seed.Actor + "\tepoch=" + seed.Epoch +
+                "\ttoken=" + seed.Token + "\tack=" + seed.Acknowledged + "\tvalues=" + seed.Values.Count);
     }
 }

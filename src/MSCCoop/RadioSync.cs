@@ -213,6 +213,14 @@ sealed class RadioSync
                 sources[0] = one == null ? null : one.GetComponent<AudioSource>(); sources[1] = folk == null ? null : folk.GetComponent<AudioSource>();
                 PauseBroadcast(Fsm(one, "Update")); PauseBroadcast(Fsm(folk, "Update"));
             }
+            // Only these native object/FSM pairs can match a receiver below.
+            // Avoid rebuilding hierarchy strings for every unrelated world FSM
+            // on each discovery pass; newly created receivers are still scanned.
+            string objectName = fsm.gameObject.name, fsmName = fsm.FsmName;
+            bool candidate = fsmName == "Knob" && (objectName == "RadioTuner" || objectName == "Power" || objectName == "RadioVolume") ||
+                objectName == "Paikallisradio" && (fsmName == "Play" || fsmName == "PlayOld") ||
+                objectName == "CDPlayer" && fsmName == "Update" || objectName == "Power" && fsmName == "Use";
+            if (!candidate) continue;
             string path = PathOf(fsm.transform);
             if (path == "RADIO/Paikallisradio" && (fsm.FsmName == "Play" || fsm.FsmName == "PlayOld")) PauseBroadcast(fsm);
             if (path == "SATSUMA(557kg, 248)/Electricity/SpeakerBass/CDPlayer" && fsm.FsmName == "Update")

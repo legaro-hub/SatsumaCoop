@@ -146,10 +146,21 @@ sealed class LanTransport : ITransport
         {
             if (i >= peers.Count) continue;
             var p = peers[i];
-            if (!Pump(p)) { Lose(p); continue; }
+            bool pumped = false;
             bool malformed; byte ch; int count;
-            while (PopFrame(p, buffer, out ch, out count, out malformed))
+            while (true)
             {
+                // A previous Receive may have buffered several complete frames.
+                // Deliver those before observing FIN; otherwise a queued native
+                // Disconnect behind another frame is discarded as PeerLost.
+                if (!PopFrame(p, buffer, out ch, out count, out malformed))
+                {
+                    if (malformed) { Lose(p); break; }
+                    if (pumped) break;
+                    pumped = true;
+                    if (!Pump(p)) { Lose(p); break; }
+                    continue;
+                }
                 if (ch == IdentChannel)
                 {
                     if (!isHost)
@@ -170,7 +181,6 @@ sealed class LanTransport : ITransport
                 if (p.Id == 0) { Lose(p); break; }
                 peer = p.Id; channel = (Channel)ch; length = count; return true;
             }
-            if (malformed) Lose(p);
         }
         return false;
     }

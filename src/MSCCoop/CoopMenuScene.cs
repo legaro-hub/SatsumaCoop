@@ -82,7 +82,9 @@ sealed class CoopMenuScene(NetRunner runner)
         if (renderedFrame != Time.frameCount)
         {
             renderedFrame = Time.frameCount;
-            camera.Render();
+            var activeTexture=RenderTexture.active;
+            try { camera.Render(); }
+            finally { RenderTexture.active=activeTexture; }
         }
     }
 
@@ -232,7 +234,12 @@ sealed class CoopMenuScene(NetRunner runner)
         foreach (var model in models) if (model != null) model.Dispose();
         Array.Clear(models,0,models.Length); Array.Clear(hips,0,hips.Length);
         if (actors != null) UnityEngine.Object.Destroy(actors);
-        if (image != null) { image.Release(); UnityEngine.Object.Destroy(image); image = null; }
+        if (image != null)
+        {
+            if (camera != null && camera.targetTexture == image) camera.targetTexture=null;
+            if (RenderTexture.active == image) RenderTexture.active=null;
+            image.Release(); UnityEngine.Object.Destroy(image); image = null;
+        }
         if (root != null) UnityEngine.Object.Destroy(root);
         hidden.Clear(); blocked.Clear(); root = actors = grill = null; car = null; camera = nativeCamera = null;
     }

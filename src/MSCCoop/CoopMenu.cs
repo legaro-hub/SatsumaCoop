@@ -83,9 +83,9 @@ sealed class CoopMenu(NetRunner runner)
         if (nativeCamera == null) return;
         originalMenu = new RenderTexture(Screen.width,Screen.height,24,RenderTextureFormat.ARGB32) { hideFlags = HideFlags.HideAndDontSave };
         originalMenu.Create();
-        var previous = nativeCamera.targetTexture; int mask = nativeCamera.cullingMask;
+        var previous = nativeCamera.targetTexture; var activeTexture=RenderTexture.active; int mask = nativeCamera.cullingMask;
         try { preview?.ShowNative(true); if (nativeCamera == suppressedCamera) nativeCamera.cullingMask = suppressedMask; nativeCamera.targetTexture = originalMenu; nativeCamera.Render(); }
-        finally { nativeCamera.targetTexture = previous; nativeCamera.cullingMask = mask; preview?.ShowNative(false); }
+        finally { RenderTexture.active=activeTexture; nativeCamera.targetTexture = previous; nativeCamera.cullingMask = mask; preview?.ShowNative(false); }
     }
 
     void RestoreNativeCamera()
@@ -97,6 +97,7 @@ sealed class CoopMenu(NetRunner runner)
     void ReleaseOriginal()
     {
         if (originalMenu == null) return;
+        if (RenderTexture.active == originalMenu) RenderTexture.active=null;
         originalMenu.Release(); UnityEngine.Object.Destroy(originalMenu); originalMenu = null;
     }
 
@@ -612,7 +613,11 @@ sealed class CoopMenu(NetRunner runner)
     {
         const float inset=24, gap=16;
         float drawerWidth=Mathf.Min(880,width-96);
-        var area=new Rect((width-drawerWidth)*.5f,170,drawerWidth,514);
+        var area=new Rect((width-drawerWidth)*.5f,240,drawerWidth,444);
+        var panelColour=GUI.color;
+        GUI.color=new Color(panelColour.r,panelColour.g,panelColour.b,panelColour.a*.88f);
+        GUI.DrawTexture(area,menuBrown);
+        GUI.color=panelColour;
         float innerWidth=drawerWidth-inset*2;
         GUI.Label(new Rect(area.x+inset,area.y+8,innerWidth-144,42),"НАСТРОЙКИ ЛОББИ",menuTitle);
         if(GUI.Button(new Rect(area.xMax-inset-128,area.y+10,128,40),"ЗАКРЫТЬ",lobbyButton))showConnection=false;
@@ -642,7 +647,6 @@ sealed class CoopMenu(NetRunner runner)
                         catch(Exception){localAddresses="IPv4 в настройках сети Windows";}
                     GUILayout.Label("АДРЕС ХОЗЯИНА",connectionHint);
                     GUILayout.Label(localAddresses,menuText);
-                    GUILayout.Label("Порт TCP / UDP: "+port,connectionHint);
                 }
             }
             else GUILayout.Label("Приглашения отправляет хозяин лобби. Отметьте готовность на основном экране.",connectionHint);

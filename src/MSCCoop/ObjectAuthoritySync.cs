@@ -48,6 +48,9 @@ sealed partial class ObjectSync
     public event Action<NetObject> PhysicsWriterFreezing;
     // Dependencies may wait for an ordered semantic seed; they must not consult local Ready.
     public Func<NetObject, bool> PhysicsWriterDependenciesReady { get; set; }
+    // Semantic final journals must be acknowledged while this owner/epoch is
+    // still current, before an ownership intent or revoke ACK can advance it.
+    public Func<NetObject, bool> PhysicsWriterFreezeDependenciesReady { get; set; }
     public byte EffectivePhysicsWriter(NetObject obj)
     {
         if (obj == null) return byte.MaxValue;
@@ -165,9 +168,9 @@ sealed partial class ObjectSync
         if (obj.Owner.Owner == Local) QueueLocalRelease(obj);
     }
     void SendClaim(ObjectClaimIntent intent)
-    { var obj=registry.Find(intent.Id);if(!gifuParking.SendBeforeAck(obj))return;if(intent.HasSeed&&kekmetRig.Manages(obj))kekmetRig.SendBeforeAck(obj,session.HostConnection,0); var w = session.BeginMessage(MessageType.ObjectClaim); ObjectAuthorityMessages.WriteClaim(w, intent); session.Send(session.HostConnection, Channel.Control); }
+    { var obj=registry.Find(intent.Id);if(PhysicsWriterFreezeDependenciesReady!=null&&!PhysicsWriterFreezeDependenciesReady(obj))return;if(!gifuParking.SendBeforeAck(obj))return;if(intent.HasSeed&&kekmetRig.Manages(obj))kekmetRig.SendBeforeAck(obj,session.HostConnection,0); var w = session.BeginMessage(MessageType.ObjectClaim); ObjectAuthorityMessages.WriteClaim(w, intent); session.Send(session.HostConnection, Channel.Control); }
     void SendRelease(ObjectReleaseIntent intent)
-    { var obj=registry.Find(intent.Id);if(!gifuParking.SendBeforeAck(obj))return;if(intent.HasSeed&&kekmetRig.Manages(obj))kekmetRig.SendBeforeAck(obj,session.HostConnection,0); var w = session.BeginMessage(MessageType.ObjectRelease); ObjectAuthorityMessages.WriteRelease(w, intent); session.Send(session.HostConnection, Channel.Control); }
+    { var obj=registry.Find(intent.Id);if(PhysicsWriterFreezeDependenciesReady!=null&&!PhysicsWriterFreezeDependenciesReady(obj))return;if(!gifuParking.SendBeforeAck(obj))return;if(intent.HasSeed&&kekmetRig.Manages(obj))kekmetRig.SendBeforeAck(obj,session.HostConnection,0); var w = session.BeginMessage(MessageType.ObjectRelease); ObjectAuthorityMessages.WriteRelease(w, intent); session.Send(session.HostConnection, Channel.Control); }
     Connection AuthorityConnection(byte slot)
     { foreach (var c in session.Connections) if (c.Established && c.Slot == slot) return c; return null; }
     bool ClaimPermitted(NetObject obj, byte actor, ObjectClaimIntent intent)
@@ -390,6 +393,7 @@ sealed partial class ObjectSync
             if (!revoked.TryGetValue(id, out var revoke) || !authorityFrames.TryGetValue(id, out var seed) ||
                 !ObjectAuthorityMessages.SameOwner(seed.Owner, revoke.Owner)) { revokeAckAfterStep.Remove(id); continue; }
             var obj=registry.Find(id);
+            if(PhysicsWriterFreezeDependenciesReady!=null&&!PhysicsWriterFreezeDependenciesReady(obj))continue;
             if(!gifuParking.SendBeforeAck(obj))continue;
             if(kekmetRig.Manages(obj)&&!kekmetRig.SendBeforeAck(obj,session.HostConnection,revoke.TransferSequence))continue;
             var w = session.BeginMessage(MessageType.ObjectRevokeAck);

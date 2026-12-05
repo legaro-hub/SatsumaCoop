@@ -225,7 +225,8 @@ sealed class NetRunner : MonoBehaviour
         thermal = new VehicleThermalSync(objects.Registry, objects);
         resources = new NativeVehicleResourceGuard(objects.Registry, objects);
         objects.PhysicsWriterDependenciesReady = obj =>
-            thermal.IsPhysicsWriterDependencyReady(obj) && objects.IsGifuParkingDependencyReady(obj);
+            thermal.IsPhysicsWriterDependencyReady(obj) && objects.IsGifuParkingDependencyReady(obj) && damage.IsPhysicsWriterDependencyReady(obj);
+        objects.PhysicsWriterFreezeDependenciesReady = obj => damage.IsPhysicsWriterFreezeReady(obj);
         radios = new RadioSync();
         radios.ActorWorldPosition = actor => players.TryGetWorldPose(actor, out var pose, out _, out _) ? (Vector3?)pose : null;
         consumables = new ConsumableSync(objects.Registry) { RemoteHand = players.TryGetRemoteHand };
