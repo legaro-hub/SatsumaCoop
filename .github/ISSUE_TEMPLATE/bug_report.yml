@@ -6,7 +6,7 @@ body:
     id: build
     attributes:
       label: Сборка мода
-      placeholder: 0.3.16-b009
+      placeholder: 0.3.16-b010
     validations:
       required: true
   - type: dropdown

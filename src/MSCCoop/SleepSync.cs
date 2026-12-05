@@ -290,7 +290,8 @@ sealed class SleepSync
 
     bool EnoughPresent()
     {
-        if (NeededCount < 2)
+        // A host may continue the campaign alone; the ready mask already requires every present player.
+        if (NeededCount < 1)
             return false;
         foreach (var connection in session.Connections)
             if (connection.Established && connection.Loading)

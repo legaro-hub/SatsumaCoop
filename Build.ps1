@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$GamePath,
     [string]$Compiler = $env:MSC_CSC_PATH,
-    [ValidateRange(1,65535)][int]$BuildNumber = 9
+    [ValidateRange(1,65535)][int]$BuildNumber = 10
 )
 $ErrorActionPreference = 'Stop'
 $taskProjectRoot = $PSScriptRoot
