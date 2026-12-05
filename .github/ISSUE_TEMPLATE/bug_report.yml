@@ -1,0 +1,48 @@
+name: Ошибка
+description: Сообщить о проблеме в игре или подключении
+title: "[Ошибка] "
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Сборка мода
+      placeholder: 0.3.16-b008
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: У кого ошибка?
+      options:
+        - Хост
+        - Гость
+        - У всех
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Подключение
+      options:
+        - Steam
+        - IP / LAN
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Версия игры, MSCLoader и число игроков
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      description: Действия по порядку, ожидаемый и фактический результат.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Ошибки или фрагмент отчёта
+      description: Уберите имена папок Windows, адреса сети и идентификаторы аккаунтов. Полное личное сохранение не прикладывайте.

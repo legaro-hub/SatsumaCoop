@@ -1,0 +1,850 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using HutongGames.PlayMaker;
+using MSCCoop.Net;
+using MSCLoader;
+using UnityEngine;
+
+namespace MSCCoop;
+
+// Native collisions remain the only source of dents. This module copies the resulting local-space
+// vertices, rather than replaying a collision with a different native random roll on the proxy.
+sealed class DamageSync(ObjectRegistry registry, ObjectSync objects)
+{
+    const int ChunkVertices = 240;
+    const int MaxVertices = 65535;
+    const int MaxChunks = 274;
+    const float PositionLimit = 12f;
+    const double ScanInterval = .25;
+    const double FullInterval = 30;
+    const double ValuesInterval = .5;
+    const float WearEpsilon = .00001f;
+    const int MeshBudget = 4;
+    static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+    static readonly Color32[] NoColors = new Color32[0];
+    static readonly BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+    static readonly FieldInfo DeformVertices = typeof(Deformable).GetField("vertices", Private);
+    static readonly FieldInfo DeformColors = typeof(Deformable).GetField("colors", Private);
+    static readonly FieldInfo DeformDirty = typeof(Deformable).GetField("meshUpdate", Private);
+    static readonly FieldInfo Damage2Filters = typeof(CarDamage2).GetField("meshfilters", Private);
+
+    sealed class Native
+    {
+        public uint Id;
+        public Behaviour Component;
+        public readonly uint[] RepairSequence = new uint[Protocol.MaxPlayers];
+        public NetObject Anchor;
+        public bool Suppressed;
+        public bool Enabled;
+        public float Original;
+    }
+    sealed class Pending
+    {
+        public uint Revision;
+        public ushort Epoch;
+        public byte Writer;
+        public ushort Chunks;
+        public ushort Next;
+        public Vector3[] Vertices;
+        public Color32[] Colors;
+    }
+    sealed class Outgoing
+    {
+        public Vector3[] Vertices;
+        public Color32[] Colors;
+        public readonly List<int> Indices = new();
+        public int Cursor;
+        public uint Revision;
+        public ushort Epoch;
+        public byte Writer;
+        public bool ColorsPresent;
+    }
+    sealed class Surface
+    {
+        public uint Id;
+        public string Key;
+        public Native Source;
+        public MeshFilter Filter;
+        public MeshCollider Collider;
+        public bool ColliderOnly;
+        public Mesh Mesh;
+        public Vector3[] Base;
+        public Vector3[] Last;
+        public Color32[] LastColors;
+        public double NextFull;
+        public uint SentRevision;
+        public uint ReceivedRevision;
+        public ushort ReceivedEpoch;
+        public byte ReceivedWriter = 255;
+        public uint CanonicalRevision;
+        public Pending Pending;
+        public Outgoing Out;
+    }
+    sealed class Wear
+    {
+        public uint Id;
+        public string Key;
+        public FsmFloat Value;
+        public PlayMakerFSM Fsm;
+        public NetObject Anchor;
+        public float Last;
+        public float Total;
+        public float Min = -1000, Max = 1000, MaxDelta = 200;
+        public bool DamageIncreases, OwnerOnly;
+        public float PendingDelta;
+        public bool HasPending;
+        public uint SentSequence;
+        public uint GuestSequence;
+        public uint Revision;
+        public uint ReceivedRevision;
+        public double NextFull;
+    }
+
+    readonly List<Native> natives = new();
+    readonly Dictionary<uint, Native> byNative = new();
+    readonly List<Surface> surfaces = new();
+    readonly Dictionary<uint, Surface> bySurface = new();
+    readonly HashSet<MeshFilter> seenFilters = new();
+    readonly HashSet<MeshCollider> seenColliders = new();
+    readonly HashSet<uint> ambiguous = new();
+    readonly List<Wear> values = new();
+    readonly Dictionary<uint, Wear> byValue = new();
+    Session session;
+    NetObject satsuma;
+    bool ready;
+    double nextScan;
+    double nextValues;
+    int sendCursor;
+    uint repairSequence;
+    public int RepairsRequested { get; private set; }
+    public int RepairsApplied { get; private set; }
+    public int Sent { get; private set; }
+    public int Applied { get; private set; }
+    public int VerticesApplied { get; private set; }
+    public int ValuesApplied { get; private set; }
+    public int Rejected { get; private set; }
+    public int Unsupported { get; private set; }
+    public int MeshCount => surfaces.Count;
+    public int WearCount => values.Count;
+    public string LastChangedMesh { get; private set; } = "";
+    public string DebugStatus => "Повреждения: сеток=" + MeshCount + "; износ=" + WearCount +
+        "; источников=" + natives.Count + "; отправлено=" + Sent + "; применено=" + Applied +
+        "; вершин=" + VerticesApplied + "; износПрименён=" + ValuesApplied + "; отклонено=" + Rejected +
+        "; безПоддержки=" + Unsupported + "; ремонт=" + RepairsRequested + "/" + RepairsApplied + "; последняя=" + LastChangedMesh;
+    bool Active => ready && session != null && session.State == SessionState.Connected;
+
+    public void Attach(Session value)
+    {
+        if (session != null)
+            session.MessageReceived -= OnMessage;
+        session = value;
+        session.MessageReceived += OnMessage;
+        Sent = Applied = VerticesApplied = ValuesApplied = Rejected = Unsupported = 0;
+        nextScan = nextValues = 0;
+    }
+
+    public void Detach()
+    {
+        if (session != null)
+            session.MessageReceived -= OnMessage;
+        RestoreNatives();
+        session = null;
+        Clear();
+    }
+
+    public void OnLevelLoaded()
+    {
+        RestoreNatives();
+        Clear();
+    }
+
+    void Clear()
+    {
+        ready = false;
+        natives.Clear();
+        byNative.Clear();
+        repairSequence = 0;
+        surfaces.Clear();
+        bySurface.Clear();
+        seenFilters.Clear();
+        seenColliders.Clear();
+        ambiguous.Clear();
+        values.Clear();
+        byValue.Clear();
+        satsuma = null;
+        sendCursor = 0;
+    }
+
+    public void OnGameReady()
+    {
+        RestoreNatives();
+        Clear();
+        if (session == null)
+            return;
+        foreach (var obj in registry.Objects)
+            if (obj.IsVehicle && obj.Go != null && obj.Go.name.StartsWith("SATSUMA", StringComparison.Ordinal))
+                satsuma = obj;
+        foreach (CarDamage damage in Resources.FindObjectsOfTypeAll(typeof(CarDamage)))
+        {
+            var source = AddNative(damage);
+            if (source == null) continue;
+            var filters = damage.meshFilters;
+            if (filters == null || filters.Length == 0)
+                filters = damage.GetComponentsInChildren<MeshFilter>(true);
+            foreach (var filter in filters) AddSurface(source, filter, null, false);
+            if (damage.meshCollider != null) AddSurface(source, null, damage.meshCollider, true);
+        }
+        foreach (CarDamage2 damage in Resources.FindObjectsOfTypeAll(typeof(CarDamage2)))
+        {
+            var source = AddNative(damage);
+            if (source == null) continue;
+            var filters = Damage2Filters == null ? null : Damage2Filters.GetValue(damage) as MeshFilter[];
+            if (filters == null || filters.Length == 0) filters = damage.optionalMeshList;
+            if (filters == null || filters.Length == 0) filters = damage.GetComponentsInChildren<MeshFilter>(true);
+            foreach (var filter in filters) AddSurface(source, filter, null, false);
+        }
+        foreach (Deformable damage in Resources.FindObjectsOfTypeAll(typeof(Deformable)))
+        {
+            var source = AddNative(damage);
+            if (source == null) continue;
+            var filter = damage.meshFilter != null ? damage.meshFilter : damage.GetComponent<MeshFilter>();
+            var collider = damage.DeformMeshCollider ? damage.GetComponent<MeshCollider>() : null;
+            AddSurface(source, filter, collider, false);
+        }
+        BuildWear();
+        ready = true;
+        nextScan = nextValues = 0;
+        ModConsole.Print("Кооператив: повреждения — сеток " + MeshCount + ", штатных источников " + natives.Count +
+            ", первичных значений износа " + WearCount + ", без поддержки " + Unsupported + ".");
+    }
+
+    Native AddNative(Behaviour component)
+    {
+        if (component == null || component.gameObject.hideFlags != HideFlags.None)
+            return null;
+        var anchor = FindAnchor(component.transform);
+        if (anchor == null)
+            return null; // No traffic/NPC/asset meshes outside the existing object registry.
+        var sameTypeIndex = 0;
+        foreach (var other in component.GetComponents<Behaviour>())
+        {
+            if (other == component) break;
+            if (other.GetType() == component.GetType()) sameTypeIndex++;
+        }
+        var id = Fnv.Hash32(anchor.Key + "/native-damage/" + RelativePath(anchor.Go.transform, component.transform) +
+            ":" + component.GetType().FullName + ":" + sameTypeIndex);
+        var item = new Native { Id = id, Component = component, Anchor = anchor };
+        if (!byNative.ContainsKey(id)) byNative.Add(id, item);
+        natives.Add(item);
+        return item;
+    }
+
+    NetObject FindAnchor(Transform transform)
+    {
+        for (var t = transform; t != null; t = t.parent)
+        {
+            var obj = registry.Find(t.gameObject);
+            if (obj != null) return obj;
+        }
+        return null;
+    }
+
+    static string RelativePath(Transform root, Transform transform)
+    {
+        var path = "";
+        for (var t = transform; t != null && t != root; t = t.parent)
+        {
+            var duplicate = 0;
+            if (t.parent != null)
+                for (var i = 0; i < t.GetSiblingIndex(); i++)
+                    if (t.parent.GetChild(i).name == t.name) duplicate++;
+            var part = t.name + (duplicate == 0 ? "" : "[" + duplicate + "]");
+            path = path.Length == 0 ? part : part + "/" + path;
+        }
+        return path;
+    }
+
+    void AddSurface(Native source, MeshFilter filter, MeshCollider collider, bool colliderOnly)
+    {
+        if (colliderOnly ? collider == null || !seenColliders.Add(collider) : filter == null || !seenFilters.Add(filter))
+            return;
+        try
+        {
+            var transform = colliderOnly ? collider.transform : filter.transform;
+            var anchor = FindAnchor(transform) ?? source.Anchor;
+            var mesh = colliderOnly ? collider.sharedMesh : filter.mesh;
+            if (mesh == null || mesh.vertexCount == 0 || mesh.vertexCount > MaxVertices)
+            {
+                Unsupported++;
+                return;
+            }
+            var meshName = colliderOnly ? "collision" : mesh.name.Replace(" Instance", "");
+            var key = anchor.Key + "/damage/" + RelativePath(anchor.Go.transform, transform) +
+                (colliderOnly ? ":collider:" : ":render:") + meshName + ":" + mesh.vertexCount + ":" + mesh.subMeshCount;
+            var id = Fnv.Hash32(key);
+            if (ambiguous.Contains(id)) { Unsupported++; return; }
+            if (bySurface.TryGetValue(id, out var previous))
+            {
+                surfaces.Remove(previous);
+                bySurface.Remove(id);
+                ambiguous.Add(id);
+                Unsupported += 2;
+                return;
+            }
+            var vertices = mesh.vertices;
+            var colors = mesh.colors32;
+            var surface = new Surface
+            {
+                Id = id, Key = key, Source = source, Filter = filter, Collider = collider,
+                ColliderOnly = colliderOnly, Mesh = mesh, Base = (Vector3[])vertices.Clone(), Last = vertices,
+                LastColors = colors.Length == vertices.Length ? colors : null,
+            };
+            surfaces.Add(surface);
+            bySurface.Add(id, surface);
+        }
+        catch (Exception e)
+        {
+            Unsupported++;
+            ModConsole.Warning("Кооператив: сетка повреждений недоступна: " + e.Message);
+        }
+    }
+
+    void BuildWear()
+    {
+        foreach (var fsm in registry.Fsms)
+        {
+            if (fsm == null || !registry.TryGetFsmId(fsm, out var fsmId)) continue;
+            var key = registry.FsmKey(fsm);
+            foreach (var value in fsm.FsmVariables.FloatVariables)
+            {
+                var mechanical = fsm.FsmName == "Data" && key.IndexOf("/CarSimulation/MechanicalWear#Data", StringComparison.Ordinal) >= 0 && value.Name.StartsWith("Wear", StringComparison.Ordinal);
+                var status = fsm.FsmName == "Data" && key.IndexOf("Database/PartsStatus/", StringComparison.Ordinal) >= 0 && value.Name == "Wear";
+                var tire = fsm.FsmName == "Use" && value.Name == "TireHealth";
+                var oilfilter = fsm.FsmName == "Data" && key.IndexOf("Database/PartsStatus/Oilfilter#Data", StringComparison.Ordinal) >= 0 && value.Name == "Dirt";
+                var oilpan = fsm.FsmName == "Oil" && key.IndexOf("/CarSimulation/Engine/Oil#Oil", StringComparison.Ordinal) >= 0 && value.Name == "LeakOilpan";
+                if (!mechanical && !status && !tire && !oilfilter && !oilpan) continue;
+                var anchor = tire ? FindAnchor(fsm.transform) : satsuma;
+                if (anchor == null) { Unsupported++; continue; }
+                var id = Fnv.Hash32("damage-wear:" + value.Name, fsmId);
+                if (byValue.ContainsKey(id)) { Unsupported++; continue; }
+                var entry = new Wear { Id = id, Key = key + "/" + value.Name, Value = value, Fsm = fsm,
+                    Anchor = anchor, Last = value.Value, Total = value.Value };
+                // Native Use.Load clamps TireHealth to 0..100. Use.Status clamps filter Dirt
+                // to 1..1000, while its database keeps 0 as the not-yet-installed sentinel.
+                // Only Data.Dirt is primary; Use.Dirt/GetFsmFloat and Engine.Oil.Dirt are mirrors.
+                if (tire) { entry.Min = 0; entry.Max = 100; entry.MaxDelta = 100; entry.OwnerOnly = true; }
+                if (oilfilter) { entry.Min = 0; entry.Max = 1000; entry.MaxDelta = 1000; entry.DamageIncreases = true; entry.OwnerOnly = true; }
+                // Native Oilpan leak is clamp(Tightness / 1000, 0, 1), not Dipstick.Use.Leak
+                // (an unused legacy variable). Its result is copied only from the physics writer.
+                if (oilpan) { entry.Min = 0; entry.Max = 1; entry.MaxDelta = 1; entry.OwnerOnly = true; }
+                values.Add(entry);
+                byValue.Add(id, entry);
+            }
+        }
+    }
+
+    static bool IsDegradation(Wear value, float delta) => value.DamageIncreases ? delta > 0 : delta < 0;
+    static bool MayChange(Wear value, float delta, bool isOwner) => isOwner || !value.OwnerOnly && !IsDegradation(value, delta);
+    static float ClampWear(Wear value, float total) => Mathf.Clamp(total, value.Min, value.Max);
+
+    byte Writer(NetObject anchor, out ushort epoch)
+    {
+        epoch = 0;
+        if (anchor == null) return 0;
+        if (objects.TryGetHingeOwner(anchor, out var hinge))
+        {
+            epoch = anchor.Owner.Seq;
+            return hinge;
+        }
+        var count = 0;
+        while (anchor.AttachedTo != null && count++ < 16) anchor = anchor.AttachedTo;
+        epoch = anchor.Owner.Seq;
+        return anchor.Owner.IsOwned ? anchor.Owner.Owner : (byte)0;
+    }
+
+    bool LocalWriter(NetObject anchor)
+    {
+        if(Writer(anchor,out _)!=session.LocalSlot)return false;
+        if(anchor==null)return session.IsHost;
+        // Independent doors retain their native hinge authority; the connected
+        // car may correctly remain a replica on the door user's machine.
+        if(objects.TryGetHingeOwner(anchor,out var hinge))return hinge==session.LocalSlot&&!objects.IsHingePreparing(anchor);
+        return objects.IsPhysicsWriterReady(anchor);
+    }
+
+    void Suppress(Native item, bool suppress)
+    {
+        if (item.Component == null) return;
+        if (suppress && !item.Suppressed)
+        {
+            item.Enabled = item.Component.enabled;
+            if (item.Component is CarDamage damage) { item.Original = damage.minForce; damage.minForce = float.MaxValue; }
+            else if (item.Component is CarDamage2 second) { item.Original = second.maxMoveDelta; second.maxMoveDelta = 0; }
+            else if (item.Component is Deformable deform) { item.Original = deform.Hardness; deform.Hardness = float.MaxValue; }
+            item.Suppressed = true;
+        }
+        if (suppress)
+            item.Component.enabled = false;
+        else if (item.Suppressed)
+        {
+            if (item.Component is CarDamage damage) damage.minForce = item.Original;
+            else if (item.Component is CarDamage2 second) second.maxMoveDelta = item.Original;
+            else if (item.Component is Deformable deform) deform.Hardness = item.Original;
+            item.Component.enabled = item.Enabled;
+            item.Suppressed = false;
+        }
+    }
+
+    void RestoreNatives()
+    {
+        foreach (var item in natives) Suppress(item, false);
+    }
+
+    public void Update()
+    {
+        if (!Active) return;
+        foreach (var item in natives)
+        {
+            Suppress(item, !LocalWriter(item.Anchor));
+            // Fleetari/repair tools set the native repair flag. On a proxy the native Update is
+            // suspended, so route that request to the physical writer instead of losing it.
+            if (item.Suppressed && item.Component is CarDamage damage && damage.repair)
+            {
+                damage.repair = false;
+                RequestRepair(item);
+            }
+        }
+        // A non-owner's local wear calculation must never become a second network delta.
+        foreach (var value in values)
+        {
+            if (!MayChange(value, value.Value.Value - value.Last, LocalWriter(value.Anchor)))
+                value.Value.Value = value.Last;
+        }
+        if (session.Now >= nextValues)
+        {
+            nextValues = session.Now + ValuesInterval;
+            UpdateWear();
+        }
+    }
+
+    public void LateUpdate()
+    {
+        if (!Active) return;
+        if (session.Now >= nextScan)
+        {
+            nextScan = session.Now + ScanInterval;
+            foreach (var surface in surfaces) Capture(surface);
+        }
+        for (var sent = 0; sent < MeshBudget && surfaces.Count > 0; sent++)
+        {
+            Surface found = null;
+            for (var checkedCount = 0; checkedCount < surfaces.Count; checkedCount++)
+            {
+                sendCursor = (sendCursor + 1) % surfaces.Count;
+                if (surfaces[sendCursor].Out != null) { found = surfaces[sendCursor]; break; }
+            }
+            if (found == null) break;
+            SendChunk(found);
+        }
+    }
+
+    void Capture(Surface surface)
+    {
+        var writer = Writer(surface.Source.Anchor, out var epoch);
+        if (writer != session.LocalSlot)
+        {
+            surface.Out = null;
+            return;
+        }
+        if (surface.Out != null) return;
+        var mesh = surface.ColliderOnly ? surface.Collider == null ? null : surface.Collider.sharedMesh :
+            surface.Filter == null ? null : surface.Filter.sharedMesh;
+        if (mesh == null || mesh.vertexCount != surface.Base.Length) return;
+        surface.Mesh = mesh;
+        var vertices = mesh.vertices;
+        var colors = mesh.colors32;
+        var hasColors = colors.Length == vertices.Length;
+        var full = session.Now >= surface.NextFull;
+        var outgoing = new Outgoing { Vertices = vertices, Colors = hasColors ? colors : null,
+            ColorsPresent = hasColors, Writer = writer, Epoch = epoch };
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            if (!ValidVertex(surface, i, vertices[i])) { Rejected++; return; }
+            if (full || !hasColors && surface.LastColors != null || (vertices[i] - surface.Last[i]).sqrMagnitude > .00000001f ||
+                hasColors && (surface.LastColors == null || !Same(colors[i], surface.LastColors[i])))
+                outgoing.Indices.Add(i);
+        }
+        if (outgoing.Indices.Count == 0) return;
+        if (session.IsHost) outgoing.Revision = ++surface.CanonicalRevision;
+        else outgoing.Revision = ++surface.SentRevision;
+        if (outgoing.Revision == 0) outgoing.Revision = 1;
+        surface.Out = outgoing;
+        surface.NextFull = session.Now + FullInterval;
+    }
+
+    void SendChunk(Surface surface)
+    {
+        var outgoing = surface.Out;
+        if (outgoing == null) return;
+        var writer = Writer(surface.Source.Anchor, out var epoch);
+        if (writer != outgoing.Writer || epoch != outgoing.Epoch || writer != session.LocalSlot)
+        {
+            surface.Out = null;
+            return;
+        }
+        var count = Math.Min(ChunkVertices, outgoing.Indices.Count - outgoing.Cursor);
+        var message = session.BeginMessage(MessageType.DamageMesh);
+        message.WriteUInt(surface.Id);
+        message.WriteByte(outgoing.Writer);
+        message.Write((uint)outgoing.Epoch, 16);
+        message.WriteUInt(outgoing.Revision);
+        message.Write((uint)surface.Base.Length, 16);
+        message.Write((uint)(outgoing.Cursor / ChunkVertices), 16);
+        message.Write((uint)((outgoing.Indices.Count + ChunkVertices - 1) / ChunkVertices), 16);
+        message.Write((uint)count, 16);
+        message.WriteByte(outgoing.ColorsPresent ? (byte)1 : (byte)0);
+        for (var i = 0; i < count; i++)
+        {
+            var index = outgoing.Indices[outgoing.Cursor + i];
+            message.Write((uint)index, 16);
+            WriteVector(message, outgoing.Vertices[index]);
+            if (outgoing.ColorsPresent) WriteColor(message, outgoing.Colors[index]);
+        }
+        if (session.IsHost) session.Broadcast(Channel.Control);
+        else session.Send(session.HostConnection, Channel.Control);
+        Sent++;
+        outgoing.Cursor += count;
+        if (outgoing.Cursor >= outgoing.Indices.Count)
+        {
+            surface.Last = outgoing.Vertices;
+            surface.LastColors = outgoing.Colors;
+            surface.Out = null;
+        }
+    }
+
+    static Color32[] WhiteColors(int count)
+    {
+        var colors = new Color32[count];
+        for (var i = 0; i < count; i++) colors[i] = new Color32(255, 255, 255, 255);
+        return colors;
+    }
+
+    static bool Same(Color32 a, Color32 b) => a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+    static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+    static void WriteVector(BitWriter writer, Vector3 value) { writer.WriteFloat(value.x); writer.WriteFloat(value.y); writer.WriteFloat(value.z); }
+    static Vector3 ReadVector(BitReader reader) => new(reader.ReadFloat(), reader.ReadFloat(), reader.ReadFloat());
+    static void WriteColor(BitWriter writer, Color32 color) { writer.WriteByte(color.r); writer.WriteByte(color.g); writer.WriteByte(color.b); writer.WriteByte(color.a); }
+    static Color32 ReadColor(BitReader reader) => new(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte());
+    static bool ValidVertex(Surface surface, int index, Vector3 value) => Finite(value.x) && Finite(value.y) && Finite(value.z) &&
+        (value - surface.Base[index]).sqrMagnitude <= PositionLimit * PositionLimit;
+
+    void OnMessage(Connection from, MessageType type, BitReader reader)
+    {
+        if (type != MessageType.DamageMesh && type != MessageType.DamageValues) return;
+        if (!Active || from == null || !from.Established || (!session.IsHost && from != session.HostConnection)) { Rejected++; return; }
+        if (type == MessageType.DamageMesh) ReadMesh(from, reader);
+        else ReadWear(from, reader);
+    }
+
+    void ReadMesh(Connection from, BitReader reader)
+    {
+        var id = reader.ReadUInt();
+        var writer = reader.ReadByte();
+        var epoch = (ushort)reader.Read(16);
+        var revision = reader.ReadUInt();
+        var vertexCount = (int)reader.Read(16);
+        var chunk = (ushort)reader.Read(16);
+        var chunks = (ushort)reader.Read(16);
+        var count = (int)reader.Read(16);
+        var flags = reader.ReadByte();
+        if (reader.Overflow || !bySurface.TryGetValue(id, out var surface) || vertexCount != surface.Base.Length ||
+            writer >= Protocol.MaxPlayers || revision == 0 || chunks == 0 || chunks > MaxChunks || chunk >= chunks ||
+            count == 0 || count > ChunkVertices || flags > 1) { Rejected++; return; }
+        var owner = Writer(surface.Source.Anchor, out var ownerEpoch);
+        if (writer != owner || epoch != ownerEpoch || session.IsHost && from.Slot != writer || !session.IsHost && writer == session.LocalSlot)
+        { Rejected++; surface.Pending = null; return; }
+        if (surface.ReceivedEpoch != epoch || surface.ReceivedWriter != writer)
+        {
+            surface.ReceivedEpoch = epoch;
+            surface.ReceivedWriter = writer;
+            surface.ReceivedRevision = 0;
+            surface.Pending = null;
+        }
+        if (revision <= surface.ReceivedRevision) { Rejected++; return; }
+        if (chunk == 0)
+        {
+            surface.Pending = new Pending { Revision = revision, Epoch = epoch, Writer = writer, Chunks = chunks,
+                Vertices = (Vector3[])surface.Last.Clone(),
+                Colors = flags != 0 ? surface.LastColors == null ? WhiteColors(vertexCount) : (Color32[])surface.LastColors.Clone() : null };
+        }
+        var pending = surface.Pending;
+        if (pending == null || pending.Revision != revision || pending.Epoch != epoch || pending.Writer != writer ||
+            pending.Chunks != chunks || pending.Next != chunk || (pending.Colors != null) != (flags != 0))
+        { Rejected++; surface.Pending = null; return; }
+        for (var i = 0; i < count; i++)
+        {
+            var index = (int)reader.Read(16);
+            var position = ReadVector(reader);
+            var color = flags != 0 ? ReadColor(reader) : new Color32();
+            if (reader.Overflow || index >= vertexCount || !ValidVertex(surface, index, position))
+            { Rejected++; surface.Pending = null; return; }
+            pending.Vertices[index] = position;
+            if (pending.Colors != null) pending.Colors[index] = color;
+        }
+        pending.Next++;
+        if (pending.Next < pending.Chunks) return;
+        surface.Pending = null;
+        surface.ReceivedRevision = revision;
+        ApplyMesh(surface, pending.Vertices, pending.Colors);
+        if (session.IsHost)
+        {
+            // Exactly two peers: the only remote peer is already the native writer, so echoing a
+            // stale whole surface back could erase its next unsent collision. The host retains the
+            // canonical surface for handover and future snapshots instead.
+            surface.CanonicalRevision++;
+        }
+    }
+
+    void ApplyMesh(Surface surface, Vector3[] vertices, Color32[] colors)
+    {
+        var mesh = surface.ColliderOnly ? surface.Collider == null ? null : surface.Collider.sharedMesh :
+            surface.Filter == null ? null : surface.Filter.sharedMesh;
+        if (mesh == null || mesh.vertexCount != vertices.Length) { Rejected++; return; }
+        mesh.vertices = vertices;
+        mesh.colors32 = colors ?? NoColors;
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+        if (surface.Collider != null)
+        {
+            surface.Collider.sharedMesh = null;
+            surface.Collider.sharedMesh = mesh;
+        }
+        foreach (var native in natives)
+        {
+            if (surface.ColliderOnly || native.Component is not Deformable deform ||
+                (deform.meshFilter != null ? deform.meshFilter : deform.GetComponent<MeshFilter>()) != surface.Filter) continue;
+            // Native Deformable mutates these arrays in place. Its cache must not alias our
+            // last-sent baseline, otherwise the next owner collision would be invisible to diffing.
+            DeformVertices?.SetValue(deform, (Vector3[])vertices.Clone());
+            DeformColors?.SetValue(deform, colors == null ? NoColors : (Color32[])colors.Clone());
+            DeformDirty?.SetValue(deform, false);
+        }
+        surface.Mesh = mesh;
+        surface.Last = vertices;
+        surface.LastColors = colors;
+        Applied++;
+        VerticesApplied += vertices.Length;
+        LastChangedMesh = surface.Key;
+    }
+
+    void UpdateWear()
+    {
+        foreach (var value in values)
+        {
+            var current = value.Value.Value;
+            if (!Finite(current)) { value.Value.Value = value.Last; Rejected++; continue; }
+            current = ClampWear(value, current);
+            value.Value.Value = current;
+            var delta = current - value.Last;
+            if (!MayChange(value, delta, LocalWriter(value.Anchor))) { value.Value.Value = value.Last; delta = 0; }
+            if (session.IsHost)
+            {
+                if (Mathf.Abs(delta) > WearEpsilon)
+                {
+                    value.Total = ClampWear(value, value.Total + delta);
+                    value.Value.Value = value.Last = value.Total;
+                    value.Revision++;
+                    SendWearTotal(value);
+                }
+                else if (session.Now >= value.NextFull)
+                    SendWearTotal(value);
+            }
+            else if (!value.HasPending && Mathf.Abs(delta) > WearEpsilon)
+            {
+                if (Mathf.Abs(delta) > value.MaxDelta) { value.Value.Value = value.Last; Rejected++; continue; }
+                value.PendingDelta = delta;
+                value.HasPending = true;
+                value.SentSequence++;
+                value.Last = current;
+                var message = session.BeginMessage(MessageType.DamageValues);
+                message.WriteByte(0);
+                message.WriteUInt(value.Id);
+                message.WriteUInt(value.SentSequence);
+                Writer(value.Anchor, out var epoch);
+                message.Write((uint)epoch, 16);
+                message.WriteFloat(delta);
+                session.Send(session.HostConnection, Channel.Control);
+                Sent++;
+            }
+        }
+    }
+
+    void SendWearTotal(Wear value)
+    {
+        var message = session.BeginMessage(MessageType.DamageValues);
+        message.WriteByte(1);
+        message.WriteUInt(value.Id);
+        message.WriteUInt(value.Revision);
+        message.WriteUInt(value.GuestSequence);
+        message.WriteFloat(value.Total);
+        session.Broadcast(Channel.Control);
+        value.NextFull = session.Now + 5;
+        Sent++;
+    }
+
+    void ReadWear(Connection from, BitReader reader)
+    {
+        var kind = reader.ReadByte();
+        var id = reader.ReadUInt();
+        var sequence = reader.ReadUInt();
+        if (kind == 2) { ReadRepair(from, reader, id, sequence); return; }
+        if (!byValue.TryGetValue(id, out var value)) { Rejected++; return; }
+        if (session.IsHost && kind == 0)
+        {
+            var epoch = (ushort)reader.Read(16);
+            var delta = reader.ReadFloat();
+            var owner = Writer(value.Anchor, out var ownerEpoch);
+            if (reader.Overflow || !Finite(delta) || Mathf.Abs(delta) > value.MaxDelta || sequence == 0 || from.Slot == session.LocalSlot)
+            { Rejected++; return; }
+            if (sequence <= value.GuestSequence)
+            { SendWearTotal(value); return; }
+            if (epoch != ownerEpoch || !MayChange(value, delta, from.Slot == owner))
+            {
+                // A handover can overtake an in-flight delta. Acknowledge rejection as well, so
+                // the former writer can discard that pending delta and keep sending future repairs.
+                value.GuestSequence = sequence;
+                Rejected++;
+                SendWearTotal(value);
+                return;
+            }
+            value.GuestSequence = sequence;
+            // Include an unsampled host repair before committing the guest's wear delta.
+            var local = value.Value.Value - value.Last;
+            if (Finite(local) && MayChange(value, local, owner == session.LocalSlot)) value.Total += local;
+            value.Total = ClampWear(value, value.Total + delta);
+            value.Value.Value = value.Last = value.Total;
+            value.Revision++;
+            ValuesApplied++;
+            SendWearTotal(value);
+        }
+        else if (!session.IsHost && kind == 1)
+        {
+            var acknowledgement = reader.ReadUInt();
+            var total = reader.ReadFloat();
+            if (reader.Overflow || !Finite(total) || total < value.Min || total > value.Max || sequence < value.ReceivedRevision)
+            { Rejected++; return; }
+            var unsent = value.Value.Value - value.Last;
+            if (!Finite(unsent) || !MayChange(value, unsent, LocalWriter(value.Anchor))) unsent = 0;
+            if (value.HasPending && acknowledgement >= value.SentSequence)
+            {
+                value.HasPending = false;
+                value.PendingDelta = 0;
+            }
+            value.Total = total;
+            value.ReceivedRevision = sequence;
+            value.Last = total + (value.HasPending ? value.PendingDelta : 0);
+            value.Value.Value = value.Last + unsent;
+            ValuesApplied++;
+        }
+        else Rejected++;
+    }
+
+    void RequestRepair(Native item)
+    {
+        repairSequence++;
+        if (repairSequence == 0) repairSequence = 1;
+        RepairsRequested++;
+        if (session.IsHost) RouteRepair(item, session.LocalSlot, repairSequence);
+        else SendRepair(item, session.LocalSlot, repairSequence, false);
+    }
+
+    void SendRepair(Native item, byte origin, uint sequence, bool command)
+    {
+        Writer(item.Anchor, out var epoch);
+        var message = session.BeginMessage(MessageType.DamageValues);
+        message.WriteByte(2);
+        message.WriteUInt(item.Id);
+        message.WriteUInt(sequence);
+        message.WriteByte(origin);
+        message.WriteByte(command ? (byte)1 : (byte)0);
+        message.Write((uint)epoch, 16);
+        if (session.IsHost) session.Broadcast(Channel.Control);
+        else session.Send(session.HostConnection, Channel.Control);
+        Sent++;
+    }
+
+    void RouteRepair(Native item, byte origin, uint sequence)
+    {
+        if (sequence <= item.RepairSequence[origin]) return;
+        item.RepairSequence[origin] = sequence;
+        if (LocalWriter(item.Anchor))
+        {
+            ((CarDamage)item.Component).repair = true;
+            RepairsApplied++;
+        }
+        else SendRepair(item, origin, sequence, true);
+    }
+
+    void ReadRepair(Connection from, BitReader reader, uint id, uint sequence)
+    {
+        var origin = reader.ReadByte();
+        var command = reader.ReadByte();
+        var epoch = (ushort)reader.Read(16);
+        if (reader.Overflow || origin >= Protocol.MaxPlayers || sequence == 0 || !byNative.TryGetValue(id, out var item) ||
+            item.Component is not CarDamage damage || command > 1)
+        { Rejected++; return; }
+        Writer(item.Anchor, out var currentEpoch);
+        if (session.IsHost)
+        {
+            if (command != 0 || origin != from.Slot) { Rejected++; return; }
+            // A repair is safe across a lease change: the host selects the current writer here.
+            RouteRepair(item, origin, sequence);
+        }
+        else
+        {
+            if (command != 1 || epoch != currentEpoch || !LocalWriter(item.Anchor)) { Rejected++; return; }
+            if (sequence <= item.RepairSequence[origin]) return;
+            item.RepairSequence[origin] = sequence;
+            damage.repair = true;
+            RepairsApplied++;
+        }
+    }
+
+    static uint MeshHash(Vector3[] vertices, Color32[] colors)
+    {
+        var hash = 2166136261u;
+        foreach (var point in vertices)
+        {
+            hash = unchecked((hash ^ (uint)point.x.GetHashCode()) * 16777619u);
+            hash = unchecked((hash ^ (uint)point.y.GetHashCode()) * 16777619u);
+            hash = unchecked((hash ^ (uint)point.z.GetHashCode()) * 16777619u);
+        }
+        if (colors != null)
+            foreach (var color in colors)
+            {
+                var packed = (uint)color.r | (uint)color.g << 8 | (uint)color.b << 16 | (uint)color.a << 24;
+                hash = unchecked((hash ^ packed) * 16777619u);
+            }
+        return hash;
+    }
+
+
+    public void Dump(TextWriter writer)
+    {
+        writer.WriteLine(DebugStatus);
+        foreach (var native in natives)
+            if (native.Component != null) writer.WriteLine("N\t" + native.Id.ToString("x8") + "\t" + native.Component.GetType().Name + "\tanchor=" + native.Anchor.Id.ToString("x8") + "\tsuppressed=" + native.Suppressed);
+        foreach (var surface in surfaces)
+        {
+            double sumX = 0, sumY = 0, sumZ = 0;
+            for (var i = 0; i < surface.Last.Length; i++) { sumX += surface.Last[i].x; sumY += surface.Last[i].y; sumZ += surface.Last[i].z; }
+            writer.WriteLine("M\t" + surface.Id.ToString("x8") + "\t" + surface.Source.Component.GetType().Name + "\t" +
+                surface.Last.Length + "\thash=" + MeshHash(surface.Last, surface.LastColors).ToString("x8") + "\t" + sumX.ToString("R", Inv) + "\t" + sumY.ToString("R", Inv) + "\t" + sumZ.ToString("R", Inv) + "\t" + surface.Key);
+        }
+        foreach (var value in values)
+            writer.WriteLine("W\t" + value.Id.ToString("x8") + "\t" + value.Value.Value.ToString("R", Inv) + "\t" + value.Key);
+    }
+}
