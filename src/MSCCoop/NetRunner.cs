@@ -71,6 +71,7 @@ sealed class NetRunner : MonoBehaviour
     LanTransport lan;
     SimulatedTransport sim;
     Session session;
+    ulong sessionLobby;
     sealed class ReopenHost
     {
         public bool Steam;
@@ -511,6 +512,8 @@ sealed class NetRunner : MonoBehaviour
     void StartSession(ITransport transport, bool host, ulong hostId)
     {
         if (Active) { if (transport == steam) lobby?.Leave(); Report("Сначала выйдите из текущей совместной игры."); return; }
+        DetachSessionTransport();
+        sessionLobby = transport == steam ? lobby.Current : 0;
         previousRunInBackground = Application.runInBackground;
         backgroundChanged = true;
         Application.runInBackground = true;
@@ -518,6 +521,7 @@ sealed class NetRunner : MonoBehaviour
         ApplySimulation();
         var config = new SessionConfig { ModVersion = modVersion, GameBuild = gameBuild, PlayerName = playerName, ConnectTimeout = transport == steam ? 30 : 10 };
         session = new Session(sim, config);
+        flow.HostTransportReady = transport == steam ? () => steam != null && steam.AdmissionReady : null;
         flow.Attach(session, config);
         profiles.Attach(session);
         odometers.Attach(session);
@@ -578,8 +582,16 @@ sealed class NetRunner : MonoBehaviour
             lobby.Leave();
     }
 
+    void DetachSessionTransport()
+    {
+        sessionLobby = 0;
+        sim?.Dispose();
+        sim = null;
+    }
+
     void OnEnded(EndReason reason)
     {
+        DetachSessionTransport();
         heldItems?.Detach();
         recovery.Detach();
         vehicleKeys.Detach();
@@ -664,10 +676,14 @@ sealed class NetRunner : MonoBehaviour
         ModConsole.Warning("Кооператив: " + message);
     }
 
-    void OnLobbyMemberLeft(ulong user)
+    void OnLobbyMemberLeft(ulong departedLobby, ulong user)
     {
-        if (session == null || !session.IsHost)
+        if (session == null || sessionLobby == 0 || departedLobby != sessionLobby) return;
+        if (!session.IsHost)
+        {
+            session.NotifyLobbyHostDeparture(user);
             return;
+        }
         var connections = session.Connections;
         for (var i = 0; i < connections.Count; i++)
         {

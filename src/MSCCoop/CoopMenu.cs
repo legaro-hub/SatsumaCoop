@@ -571,8 +571,8 @@ sealed class CoopMenu(NetRunner runner)
             GUI.enabled=oldEnabled;
             string summerDescription=!session.IsHost?(hostMode==true?"Хозяин начинает новое лето.":hostMode==false?"Хозяин продолжит сохранённый мир.":"Режим выбирает хозяин."):!hasSave?"Сохранения нет.\nЛето начнётся с нуля.":newSummer?"С нуля.\nТекущий мир заменится.":"Продолжить сохранённый мир.";
             GUI.Label(new Rect(buttons,600,230,32),summerDescription,summerHint);
-            GUI.enabled=oldEnabled&&session.IsHost&&runner.Profiles.CanStart;
-            string start=newSummer?"НАЧАТЬ ЛЕТО":"ПРОДОЛЖИТЬ";
+            GUI.enabled=oldEnabled&&session.IsHost&&runner.Profiles.CanStart&&runner.Flow.CanStartCoop;
+            string start=!runner.Flow.HostTransportIsReady?"ПОДГОТОВКА…":newSummer?"НАЧАТЬ ЛЕТО":"ПРОДОЛЖИТЬ";
             if(GUI.Button(new Rect(buttons,636,230,42),session.IsHost?start:"ЖДЁМ ХОЗЯИНА",menuButton))pending=()=>Launch(newSummer);
             GUI.enabled=oldEnabled;
             if(GUI.Button(new Rect(buttons,684,230,32),"ПОКИНУТЬ ЛОББИ",lobbyButton))pending=runner.Leave;
@@ -735,12 +735,12 @@ sealed class CoopMenu(NetRunner runner)
         if (GUILayout.Button(ownReady ? "НЕ ГОТОВ" : "ГОТОВ", menuButton, GUILayout.Height(49))) pending = () => runner.Profiles.SetReady(!ownReady);
         if (session.IsHost)
         {
-            GUI.enabled = runner.Profiles.CanStart;
+            GUI.enabled = runner.Profiles.CanStart && runner.Flow.CanStartCoop;
             if (GUILayout.Button(runner.Flow.HasHostSave ? "СТАРТ • ПРОДОЛЖИТЬ" : "СТАРТ • ЛЕТО 1995", menuButton, GUILayout.Height(58)))
                 pending = () => Launch(false);
             if (runner.Flow.HasHostSave && GUILayout.Button("НОВОЕ ЛЕТО 1995", menuButton, GUILayout.Height(42))) pending = () => Launch(true);
             GUI.enabled = true;
-            GUILayout.Label("Старт доступен, когда все готовы. Новая игра откроет штатную карточку персонажа.", menuSmall);
+            GUILayout.Label(runner.Flow.HostTransportIsReady ? "Старт доступен, когда все готовы. Новая игра откроет штатную карточку персонажа." : "Steam очищает старое соединение. Дождитесь готовности.", menuSmall);
             if (runner.Lobby != null && runner.Lobby.Current != 0) DrawInvites();
             else
             {
@@ -759,7 +759,7 @@ sealed class CoopMenu(NetRunner runner)
 
     bool Launch(bool fresh)
     {
-        if (!runner.Active || runner.Session == null || !runner.Session.IsHost || !runner.Profiles.CanStart || !ApplyCampaignName() || !ApplyCampaignStartMode(fresh)) return false;
+        if (!runner.Active || runner.Session == null || !runner.Session.IsHost || !runner.Profiles.CanStart || !runner.Flow.CanStartCoop || !ApplyCampaignName() || !ApplyCampaignStartMode(fresh)) return false;
         ReleaseButtons(); preview?.Dispose(); preview = null; ReleaseOriginal(); RestoreNativeCamera(); launching = true;
         if (runner.Flow.StartCoop(fresh)) return true;
         launching = false; runner.ShowNotice("Не удалось запустить мир. Дождитесь главного меню."); return false;

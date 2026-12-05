@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace MSCCoop.Net;
 
-public sealed class SimulatedTransport : ITransport
+public sealed class SimulatedTransport : ITransport, IDisposable
 {
     struct Pending
     {
@@ -20,12 +20,25 @@ public sealed class SimulatedTransport : ITransport
     readonly Stack<byte[]> pool = new();
     double now;
     double lastReliableDue;
+    bool disposed;
 
     public SimulatedTransport(ITransport inner, int seed = 1)
     {
         this.inner = inner;
         random = new Random(seed);
-        inner.PeerLost += peer => PeerLost?.Invoke(peer);
+        inner.PeerLost += OnPeerLost;
+    }
+
+    void OnPeerLost(ulong peer) { if (!disposed) PeerLost?.Invoke(peer); }
+
+    // This wrapper owns its queue and event subscription, never the reusable
+    // inner Steam transport. A later lobby creates a fresh wrapper.
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        inner.PeerLost -= OnPeerLost;
+        pending.Clear(); pool.Clear(); PeerLost = null;
     }
 
     public double Latency { get; set; }
@@ -39,6 +52,7 @@ public sealed class SimulatedTransport : ITransport
 
     public bool Send(ulong peer, Channel channel, byte[] data, int length)
     {
+        if (disposed) return false;
         if (!Enabled && pending.Count == 0)
             return inner.Send(peer, channel, data, length);
 
@@ -57,13 +71,17 @@ public sealed class SimulatedTransport : ITransport
         return true;
     }
 
-    public bool Receive(byte[] buffer, out ulong peer, out Channel channel, out int length) =>
-        inner.Receive(buffer, out peer, out channel, out length);
+    public bool Receive(byte[] buffer, out ulong peer, out Channel channel, out int length)
+    {
+        if (!disposed) return inner.Receive(buffer, out peer, out channel, out length);
+        peer = 0; channel = 0; length = 0; return false;
+    }
 
-    public void Close(ulong peer) => inner.Close(peer);
+    public void Close(ulong peer) { if (!disposed) inner.Close(peer); }
 
     public void Update(double time)
     {
+        if (disposed) return;
         now = time;
         var kept = 0;
         for (var i = 0; i < pending.Count; i++)

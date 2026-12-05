@@ -63,6 +63,7 @@ public sealed class Session
     readonly BitReader reader;
     readonly List<Connection> connections = new();
     readonly List<ulong> pendingLostPeers = new();
+    Connection departedLobbyHost;
     readonly PlayerInfo[] players = new PlayerInfo[Protocol.MaxPlayers];
     double now;
     double connectStarted;
@@ -265,14 +266,35 @@ public sealed class Session
         Drop(peer,EndReason.Left);return true;
     }
 
+    // Only the owning transport/lobby adapter may report an authenticated native
+    // departure. Network packets still pass their normal membership filters.
+    public void NotifyLobbyHostDeparture(ulong peer)
+    {
+        var host = HostConnection;
+        if (State != SessionState.Idle && !IsHost && host != null && host.Id == peer)
+            departedLobbyHost = host;
+    }
+
+    bool ProcessLobbyHostDeparture()
+    {
+        var host = departedLobbyHost; departedLobbyHost = null;
+        if (host == null || IsHost || State == SessionState.Idle || !ReferenceEquals(host, HostConnection)) return false;
+        End(EndReason.HostLeft); return true;
+    }
+
     public void Update(double time)
     {
         now = time;
         transport.Update(time);
+        if (ProcessLobbyHostDeparture()) return;
         ProcessPeerLosses();
         var receivedPackets = 0;
         while (State != SessionState.Idle && receivedPackets++ < MaxPacketsPerUpdate && transport.Receive(receiveBuffer, out var peer, out var channel, out var length))
+        {
             HandlePacket(peer, channel, length);
+            if (ProcessLobbyHostDeparture()) return;
+        }
+        if (ProcessLobbyHostDeparture()) return;
         ProcessPeerLosses();
 
         hostSave.Tick(now);
@@ -657,6 +679,7 @@ public sealed class Session
         held.Clear();
         heldBytes = 0;
         pendingLostPeers.Clear();
+        departedLobbyHost = null;
         holding = false;
         HostSaveNoticesEnabled = false;
         hostSave = new HostSaveCoordinator();

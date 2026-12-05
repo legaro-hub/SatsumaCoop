@@ -76,7 +76,7 @@ sealed class SteamLobby
     public event Action<ulong> JoinedAsClient;
     public event Action<string> Failed;
     public event Action<string> Warned;
-    public event Action<ulong> MemberLeft;
+    public event Action<ulong, ulong> MemberLeft;
 
     public ulong Current { get; private set; }
 
@@ -478,7 +478,7 @@ sealed class SteamLobby
             | EChatMemberStateChange.k_EChatMemberStateChangeKicked
             | EChatMemberStateChange.k_EChatMemberStateChangeBanned;
         if (update.m_ulSteamIDLobby == Current && ((EChatMemberStateChange)update.m_rgfChatMemberStateChange & gone) != 0)
-            MemberLeft?.Invoke(update.m_ulSteamIDUserChanged);
+            MemberLeft?.Invoke(update.m_ulSteamIDLobby, update.m_ulSteamIDUserChanged);
     }
 
     public void Dispose()

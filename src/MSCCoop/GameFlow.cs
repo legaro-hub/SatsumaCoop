@@ -106,6 +106,11 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     double pendingClientContinueUntil;
     Collider continueButton;
     Collider newGameButton;
+    Collider beginButton;
+    readonly List<MenuStartGate> menuStartGates = new();
+    public Func<bool> HostTransportReady { get; set; }
+    public bool HostTransportIsReady => HostTransportReady == null || HostTransportReady();
+    public bool CanStartCoop => InMenu && !Application.isLoadingLevel && session != null && session.IsHost && session.State == SessionState.Connected && HostTransportIsReady;
     bool saveReady;
     bool startingFromHost;
     bool saveSent;
@@ -179,6 +184,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     public void Detach()
     {
         RestoreSaveHooks();
+        CancelMenuStarts();
         introSkip.Restore(); beginFsm = null; pendingClientContinue = false;
         FailReopen("Сессия завершилась до подтверждения сохранения. Повторный вход не открыт.");
         var wasClient = session != null && !session.IsHost;
@@ -200,6 +206,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     public void OnLevelLoaded()
     {
         campaignDaysReady = false;
+        menuStartGates.RemoveAll(gate => gate.Fsm == null);
         if (session != null) session.HostSaveNoticesEnabled = false;
         introSkip.Restore(); beginFsm = null;
         if (InMenu)
@@ -287,8 +294,8 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
                     pendingClientContinue = false; Fail("Штатный переход Continue не инициализировался после получения мира.");
                 }
             }
-            SetMenuButtons(session == null || session.IsHost);
-            if (AutoStart && continueFsm != null && session != null && session.IsHost && HasClient())
+            SetMenuButtons(session == null || session.IsHost && HostTransportIsReady);
+            if (AutoStart && continueFsm != null && CanStartCoop && HasClient())
             {
                 AutoStart = false;
                 continueFsm.SendEvent(ContinueEvent);
@@ -314,7 +321,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
 
     public bool StartCoop(bool fresh)
     {
-        if (!InMenu || Application.isLoadingLevel || session == null || !session.IsHost || session.State != SessionState.Connected) return false;
+        if (!CanStartCoop) return false;
         if (fresh || !HasHostSave)
         {
             if (newGameFsm == null) return false;
@@ -336,9 +343,9 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         {
             if (fsm == null || fsm.FsmName != "SetSize") continue;
             string path = MenuPath(fsm.transform);
-            if (path == "Interface/Buttons/ButtonContinue") continueCandidate = fsm;
-            else if (path == "Interface/Buttons/ButtonNewgame") newGameCandidate = fsm;
-            else if (path == BeginButton) beginCandidate = fsm;
+            if (path == "Interface/Buttons/ButtonContinue") { continueCandidate = fsm; continueButton = fsm.GetComponent<Collider>(); }
+            else if (path == "Interface/Buttons/ButtonNewgame") { newGameCandidate = fsm; newGameButton = fsm.GetComponent<Collider>(); }
+            else if (path == BeginButton) { beginCandidate = fsm; beginButton = fsm.GetComponent<Collider>(); }
         }
         TryHookMenu();
     }
@@ -351,10 +358,9 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         if (continueFsm == null && continueCandidate != null && continueCandidate.Fsm.Started)
         {
             var state = continueCandidate.GetState(ContinueState);
-            if (state != null)
+            if (InstallMenuStartGate(continueCandidate, state, "CONTINUE", "Reset globals", true, () =>
+                { BackUpSave(); OnContinue(); return session == null || !session.IsHost || saveSent; }))
             {
-                continueCandidate.FsmInject(ContinueState, OnContinue, index: 0);
-                continueCandidate.FsmInject(ContinueState, BackUpSave, index: 0);
                 continueCandidate.AddSharedGlobalTransition(ContinueEvent, ContinueState);
                 continueFsm = continueCandidate; continueButton = continueFsm.GetComponent<Collider>(); saveSent = false;
             }
@@ -362,10 +368,9 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         if (newGameFsm == null && newGameCandidate != null && newGameCandidate.Fsm.Started)
         {
             var state = newGameCandidate.GetState(NewGameState);
-            if (state != null)
+            if (InstallMenuStartGate(newGameCandidate, state, "NEW_GAME", "Mouse", false, () => { HookNewGame(); return true; }))
             {
                 newGameCandidate.AddSharedGlobalTransition("SATCOOP_NEW_GAME", NewGameState);
-                NativeFsmActionAppend.Append(state, new MenuHook(HookNewGame));
                 newGameFsm = newGameCandidate; newGameButton = newGameFsm.GetComponent<Collider>();
             }
         }
@@ -374,9 +379,9 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         if (beginFsm == null && beginCandidate != null && beginCandidate.Fsm.Started)
         {
             var terminal = beginCandidate.GetState(NewGameState);
-            if (introSkip.TryBind(terminal,
+            if (InstallMenuStartGate(beginCandidate, beginCandidate.GetState("State 2"), "BEGIN", "Delete save", false, null) && introSkip.TryBind(terminal,
                 () => session != null && session.IsHost && session.State == SessionState.Connected,
-                () => { OnContinue(); return session != null && session.IsHost && session.State == SessionState.Connected && saveSent; }))
+                () => { if (!HostTransportIsReady) return false; OnContinue(); return session != null && session.IsHost && session.State == SessionState.Connected && HostTransportIsReady && saveSent; }))
                 beginFsm = beginCandidate;
             else if (!beginWarning)
             {
@@ -385,11 +390,70 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
             }
         }
     }
-    sealed class MenuHook(Action callback) : FsmStateAction
+    sealed class MenuStartGate
     {
-        public override void Init(FsmState state) { State = state; }
-        public override void OnEnter() { callback(); Finish(); }
+        public PlayMakerFSM Fsm; public FsmState State, Native;
+        public string Approve, Cancel; public Func<bool> Prepare; public bool ClientContinue, Waiting;
+        public Session EnteredSession; public double Started;
     }
+    sealed class MenuStartAction(GameFlow owner, MenuStartGate gate) : FsmStateAction
+    {
+        public override void OnEnter() { gate.EnteredSession = owner.session; gate.Started = Time.realtimeSinceStartup; gate.Waiting = true; owner.PollMenuStart(gate); }
+        public override void OnUpdate() => owner.PollMenuStart(gate);
+        public override void OnExit() { gate.Waiting = false; gate.EnteredSession = null; }
+    }
+    bool InstallMenuStartGate(PlayMakerFSM fsm, FsmState state, string suffix, string next, bool clientContinue, Func<bool> prepare)
+    {
+        foreach (var existing in menuStartGates) if (ReferenceEquals(existing.State, state)) return true;
+        var mouse = fsm.GetState("Mouse");
+        if (state == null || state.Actions == null || state.Actions.Length == 0 || state.Transitions == null || state.Transitions.Length != 1 ||
+            state.Transitions[0].EventName != "FINISHED" || state.Transitions[0].ToState != next ||
+            mouse == null || mouse.Actions.Length != 2 || mouse.Actions[0] is not SetScale || mouse.Actions[1] is not MousePickEvent ||
+            ReferenceEquals(fsm.Fsm.ActiveState, state)) return false;
+        // Metadata-verified Mouse is the safe input state. Move ALL native actions
+        // behind one gate, including Begin's path before native Delete save.
+        var gate = new MenuStartGate { Fsm = fsm, State = state, ClientContinue = clientContinue, Prepare = prepare,
+            Approve = "SATCOOP_MENU_READY_" + suffix, Cancel = "SATCOOP_MENU_CANCEL_" + suffix };
+        gate.Native = new FsmState(fsm.Fsm) { Name = "SATCOOP_MENU_NATIVE_" + suffix, Actions = state.Actions, Transitions = state.Transitions };
+        foreach (var action in gate.Native.Actions) action.Init(gate.Native);
+        var approval = new MenuStartAction(this, gate); approval.Init(state);
+        state.Actions = new FsmStateAction[] { approval }; state.Transitions = new FsmTransition[0];
+        fsm.Fsm.States = new List<FsmState>(fsm.Fsm.States) { gate.Native }.ToArray();
+        fsm.AddSharedGlobalTransition(gate.Approve, gate.Native.Name); fsm.AddSharedGlobalTransition(gate.Cancel, "Mouse");
+        menuStartGates.Add(gate); return true;
+    }
+    void PollMenuStart(MenuStartGate gate)
+    {
+        if (!gate.Waiting) return;
+        var entered = gate.EnteredSession;
+        if (!ReferenceEquals(entered, session) || entered != null && (entered.State != SessionState.Connected || !entered.IsHost && !(gate.ClientContinue && startingFromHost)))
+        { CancelMenuStart(gate, null); return; }
+        try
+        {
+            if (entered != null && entered.IsHost && !HostTransportIsReady)
+            {
+                double now = Time.realtimeSinceStartup;
+                if (double.IsNaN(now) || double.IsInfinity(now) || now < gate.Started || now - gate.Started >= 8)
+                    CancelMenuStart(gate, "Steam ещё очищает старое соединение. Повторите запуск после готовности.");
+                return;
+            }
+            if (gate.Prepare != null && !gate.Prepare()) { CancelMenuStart(gate, "Не удалось подготовить совместный мир. Повторите запуск."); return; }
+            // Prepare can close the session synchronously. A native transition
+            // must never fall through after that cancellation or replacement.
+            if (!gate.Waiting || !ReferenceEquals(entered, session) || entered != null && (entered.State != SessionState.Connected || entered.IsHost && !HostTransportIsReady))
+            { CancelMenuStart(gate, null); return; }
+            gate.Waiting = false; gate.EnteredSession = null; gate.Fsm.SendEvent(gate.Approve);
+        }
+        catch (Exception e) { CancelMenuStart(gate, "Не удалось подготовить запуск: " + e.Message); }
+    }
+    void CancelMenuStart(MenuStartGate gate, string reason)
+    {
+        gate.Waiting = false; gate.EnteredSession = null;
+        if (gate.Fsm != null) gate.Fsm.SendEvent(gate.Cancel);
+        if (reason != null) ModConsole.Warning("Кооператив: " + reason);
+    }
+    void CancelMenuStarts() { foreach (var gate in menuStartGates) if (gate.Waiting) CancelMenuStart(gate, null); }
+
     void HookNewGame()
     {
         BackUpSave();
@@ -486,13 +550,15 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
 
     void SetMenuButtons(bool enabled)
     {
-        if (continueButton != null) continueButton.enabled = enabled;
-        if (newGameButton != null) newGameButton.enabled = enabled;
+        bool host = session != null && session.IsHost;
+        if (continueButton != null) continueButton.enabled = enabled && (!host || continueFsm != null);
+        if (newGameButton != null) newGameButton.enabled = enabled && (!host || newGameFsm != null);
+        if (beginButton != null) beginButton.enabled = enabled && (!host || beginFsm != null);
     }
 
     void OnContinue()
     {
-        if (session == null || !session.IsHost || saveSent)
+        if (session == null || !session.IsHost || session.State != SessionState.Connected || !HostTransportIsReady || saveSent)
             return;
         try
         {
