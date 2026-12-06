@@ -242,13 +242,32 @@ sealed class NativeHelmetSetup
     static bool TryRedPosition(PlacementProbe probe, out Vector3 position, out string reason)
     {
         // Native holiday-present initial world center is (26.865,.308,-36.289).
-        // Probe the ground half a metre beside it; its saved movable pose is not an anchor.
+        // Keep the original probe first, then a finite set within 1.2 m of that
+        // landmark. Its saved movable pose is not an anchor. The native convex
+        // garden table can obstruct the first point; it is never ignored.
         position = Vector3.zero; reason = "не найдена статическая опора рядом с подарком";
-        foreach (var hit in Physics.RaycastAll(new Vector3(27.4f, 3f, -36.289f), Vector3.down, 5f))
+        var origins = new[] {
+            new Vector3(27.4f, 3f, -36.289f), new Vector3(27.9f, 3f, -36.289f), new Vector3(25.9f, 3f, -36.289f),
+            new Vector3(26.865f, 3f, -35.289f), new Vector3(26.865f, 3f, -37.289f),
+            new Vector3(27.9f, 3f, -35.789f), new Vector3(27.9f, 3f, -36.789f),
+            new Vector3(25.9f, 3f, -35.789f), new Vector3(25.9f, 3f, -36.789f) };
+        foreach (var origin in origins)
         {
-            if (hit.collider == null || hit.collider.isTrigger || hit.rigidbody != null || hit.normal.y < .65f) continue;
-            var candidate = hit.point + Vector3.up * .28f;
-            if (Clear(candidate, probe, out reason)) { position = candidate; reason = "место найдено"; return true; }
+            var hits = Physics.RaycastAll(origin, Vector3.down, 5f);
+            if (hits.Length > 32) { reason = "слишком много опор рядом с подарком"; return false; }
+            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+            foreach (var hit in hits)
+            {
+                if (hit.collider == null || hit.collider.isTrigger || hit.rigidbody != null ||
+                    !Finite(hit.distance) || hit.distance < 0 || hit.distance > 5 ||
+                    !Finite(hit.point.x) || !Finite(hit.point.y) || !Finite(hit.point.z) ||
+                    Mathf.Abs(hit.point.x - origin.x) > .01f || Mathf.Abs(hit.point.z - origin.z) > .01f || hit.point.y < -2 || hit.point.y > 3 ||
+                    !Finite(hit.normal.x) || !Finite(hit.normal.y) || !Finite(hit.normal.z) || hit.normal.y < .65f) continue;
+                var candidate = hit.point + Vector3.up * .28f;
+                if (Clear(candidate, probe, out reason)) { position = candidate; reason = "место найдено"; return true; }
+                // Never try a lower surface under a blocked top support.
+                break;
+            }
         }
         return false;
     }

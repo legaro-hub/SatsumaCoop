@@ -46,7 +46,7 @@ sealed class HelmetSync
     public void OnLevelLoaded(){RestoreHooks();link.ClearWorld();ready=prepared=false;localEquip=HelmetId.None;setup.Cleanup();Array.Clear(hasActor,0,hasActor.Length);}
     void LoadWorld(string world)
     {
-        loaded=null;metadataBad=false;Array.Clear(saveWearers,0,saveWearers.Length);
+        staged=null;loaded=null;metadataBad=false;Array.Clear(saveWearers,0,saveWearers.Length);
         if(session==null||!session.IsHost||!PlayerLocationStore.ValidKey(world))return;
         try{loaded=store.Load(world);}catch(Exception e){metadataBad=true;ModConsole.Warning("Кооператив: шлемы этого сохранения не загружены: "+e.Message);}
     }
@@ -273,6 +273,7 @@ sealed class HelmetSync
     }
     void CaptureSave()
     {
+        staged=null;
         if(!Operational||!session.IsHost)return;
         if(!link.SaveReady)throw new InvalidOperationException("Нативные шлемы ещё не завершили снятие перед сохранением");
         staged=new HelmetCampaignRecord[items.Length];
