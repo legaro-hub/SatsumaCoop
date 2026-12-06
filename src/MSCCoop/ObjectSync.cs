@@ -282,6 +282,7 @@ sealed partial class ObjectSync
                 Gone(obj);
                 continue;
             }
+            if (IsNativeWearableSuspended(obj)) continue;
             if (boatRig.Manages(obj)) continue;
             var body = Body(obj);
             EnforceAuthority(obj);
@@ -1490,7 +1491,7 @@ sealed partial class ObjectSync
     void Claim(NetObject obj, bool held)
     {
         if (boatRig.RequestClaim(obj, held)) return;
-        if (obj == null || obj.HostControlled) return;
+        if (obj == null || obj.HostControlled || IsNativeWearableSuspended(obj)) return;
         if (held) { cargoSupports.Remove(obj); cargoSeeds.Remove(obj); }
         if (obj.AttachedTo != null)
         {
@@ -1596,7 +1597,7 @@ sealed partial class ObjectSync
 
     void Release(NetObject obj, bool withPose)
     {
-        if (obj == null || boatRig.Manages(obj) || obj.HostControlled || session.IsHost && cargoSupports.IsBound(obj)) return;
+        if (obj == null || IsNativeWearableSuspended(obj) || boatRig.Manages(obj) || obj.HostControlled || session.IsHost && cargoSupports.IsBound(obj)) return;
         obj.RestSteps=0; QueueLocalRelease(obj);
     }
 
@@ -1614,7 +1615,7 @@ sealed partial class ObjectSync
         {
             var index = (start + n) % objects.Count;
             var obj = objects[index];
-            if (boatRig.Manages(obj) || !IsPhysicsWriterReady(obj) || obj.Proxy || obj.AttachedTo != null || hingeMotions.ContainsKey(obj))
+            if (IsNativeWearableSuspended(obj) || boatRig.Manages(obj) || !IsPhysicsWriterReady(obj) || obj.Proxy || obj.AttachedTo != null || hingeMotions.ContainsKey(obj))
                 continue;
             var body = Body(obj);
             if (body == null || !obj.Owner.Held && (body.isKinematic || body.IsSleeping()))
@@ -1819,7 +1820,7 @@ sealed partial class ObjectSync
             if (r.Overflow)
                 return;
             var obj = registry.Find(state.Id);
-            if (obj == null || boatRig.Manages(obj) || EffectivePhysicsWriter(obj) != owner || state.OwnerSequence != obj.Owner.Seq || !obj.Proxy || hingeMotions.ContainsKey(obj))
+            if (obj == null || IsNativeWearableSuspended(obj) || boatRig.Manages(obj) || EffectivePhysicsWriter(obj) != owner || state.OwnerSequence != obj.Owner.Seq || !obj.Proxy || hingeMotions.ContainsKey(obj))
                 continue;
             if(!authorityFrames.TryGetValue(obj.Id,out var previousFrame)||previousFrame.Owner.Seq!=obj.Owner.Seq||time>=previousFrame.Time)
                 authorityFrames[obj.Id] = new ObjectAuthoritySeed { Id=obj.Id, Owner=obj.Owner, Time=time, Position=state.Position, Rotation=state.Rotation, Velocity=state.Velocity, AngularVelocity=state.AngularVelocity };

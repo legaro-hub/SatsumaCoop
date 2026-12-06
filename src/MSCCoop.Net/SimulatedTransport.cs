@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace MSCCoop.Net;
 
-public sealed class SimulatedTransport : ITransport, IDisposable
+public sealed class SimulatedTransport : ITransport, IDisconnectTransport, IDisposable
 {
     struct Pending
     {
@@ -71,13 +71,37 @@ public sealed class SimulatedTransport : ITransport, IDisposable
         return true;
     }
 
+    public bool SendDisconnect(ulong peer, byte[] data, int length)
+    {
+        if (disposed || data == null || length != 4 || data.Length < length ||
+            data[0] != (byte)(Protocol.Magic & 255) || data[1] != (byte)(Protocol.Magic >> 8) ||
+            data[2] != Protocol.Version || data[3] != (byte)MessageType.Disconnect) return false;
+        CancelPending(peer);
+        // Teardown must leave before Close even if simulated latency is enabled.
+        // Steam/non-capable transports retain their ordinary reliable send policy.
+        var terminal = inner as IDisconnectTransport;
+        return terminal != null ? terminal.SendDisconnect(peer, data, length) : inner.Send(peer, Channel.Control, data, length);
+    }
+
+    void CancelPending(ulong peer)
+    {
+        int kept = 0;
+        for (int i = 0; i < pending.Count; i++)
+        {
+            var value = pending[i];
+            if (value.Peer == peer) pool.Push(value.Data);
+            else pending[kept++] = value;
+        }
+        pending.RemoveRange(kept, pending.Count - kept);
+    }
+
     public bool Receive(byte[] buffer, out ulong peer, out Channel channel, out int length)
     {
         if (!disposed) return inner.Receive(buffer, out peer, out channel, out length);
         peer = 0; channel = 0; length = 0; return false;
     }
 
-    public void Close(ulong peer) { if (!disposed) inner.Close(peer); }
+    public void Close(ulong peer) { if (!disposed) { CancelPending(peer); inner.Close(peer); } }
 
     public void Update(double time)
     {

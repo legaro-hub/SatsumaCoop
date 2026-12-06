@@ -122,6 +122,7 @@ sealed class NetRunner : MonoBehaviour
     PubCardSync cards;
     ItemRecovery recovery;
     VehicleKeySync vehicleKeys;
+    HelmetSync helmets;
     public ItemRecovery Recovery => recovery;
     readonly PhoneSync phone = new();
     SpawnSync spawns;
@@ -239,6 +240,7 @@ sealed class NetRunner : MonoBehaviour
         {
             if (session != null && slot == session.LocalSlot) { if (!dead) players.ResetLocalMotion(); }
             else players.SetRemoteDead(slot, dead, time);
+            helmets?.SetActorDead(slot, dead);
             if (dead) { heldItems?.ReleaseActor(slot); passenger.ReleaseActor(slot); }
         };
         death.LocalDeathStarted = () =>
@@ -250,7 +252,7 @@ sealed class NetRunner : MonoBehaviour
         string testSaveRoot = null;
         flow = new GameFlow(clientSaveDir, Path.Combine(dataDir, "save-backups"), testSaveRoot);
         flow.BeforeHostSave += () => { cards?.PrepareForSave(); damage?.CancelSavePreparation(); };
-        flow.NativeSaveReady = () => payments.PrepareNativeSave() && septic.PrepareNativeSave() && thermal.PrepareNativeSave() && shared.PrepareNativeSave() && odometers.PrepareNativeSave() && fsms.PrepareNativeAssemblySave() && (cards == null || cards.ReadyToSave()) && objects.PrepareNativeVehicleSave() && (spawns == null || spawns.PrepareNativePurchaseSave()) && (items == null || items.PrepareNativeSave()) && (damage == null || damage.PrepareNativeSave());
+        flow.NativeSaveReady = () => payments.PrepareNativeSave() && septic.PrepareNativeSave() && thermal.PrepareNativeSave() && shared.PrepareNativeSave() && odometers.PrepareNativeSave() && fsms.PrepareNativeAssemblySave() && (cards == null || cards.ReadyToSave()) && objects.PrepareNativeVehicleSave() && (spawns == null || spawns.PrepareNativePurchaseSave()) && (items == null || items.PrepareNativeSave()) && (damage == null || damage.PrepareNativeSave()) && (helmets == null || helmets.PrepareNativeSave());
         flow.SaveFailed = ShowNotice;
         positions = new PlayerPositionSync(players, flow, dataDir) { ExitTransport = ExitTransport, IsLocallyDead = () => death.LocalDead };
         money = new MoneySync(flow, positions, Path.Combine(dataDir, "wallets"));
@@ -265,7 +267,8 @@ sealed class NetRunner : MonoBehaviour
         cards.StressPenalty += companyStress.AddPubLoss;
         recovery = new ItemRecovery(objects);
         vehicleKeys = new VehicleKeySync(objects.Registry,players,positions,flow,dataDir);
-        flow.SaveFailed += _ => { cards?.CancelSavePreparation(); money?.CancelSavePreparation(); vehicleKeys?.CancelSavePreparation(); septic?.CancelSavePreparation(); items?.CancelSavePreparation(); damage?.CancelSavePreparation(); };
+        helmets = new HelmetSync(objects.Registry,objects,players,positions,flow,dataDir) { IsLocallyDead = () => death.LocalDead, IsDead = death.IsDead };
+        flow.SaveFailed += _ => { cards?.CancelSavePreparation(); money?.CancelSavePreparation(); vehicleKeys?.CancelSavePreparation(); septic?.CancelSavePreparation(); items?.CancelSavePreparation(); damage?.CancelSavePreparation(); helmets?.CancelSavePreparation(); };
         death.ExitTransport = ExitTransport;
         flow.OnLevelLoaded();
         menu = new CoopMenu(this);
@@ -501,6 +504,7 @@ sealed class NetRunner : MonoBehaviour
         writer.WriteLine("# septic"); septic.Dump(writer);
         writer.WriteLine("# shared-payments"); payments.Dump(writer);
         writer.WriteLine("# quest-participants"); questPresence.Dump(writer);
+        writer.WriteLine("# shared-helmets"); helmets?.Dump(writer);
     }
 
     public void SetLogging(bool on)
@@ -552,6 +556,7 @@ sealed class NetRunner : MonoBehaviour
         cards.Attach(session);
         recovery.Attach(session);
         vehicleKeys.Attach(session);
+        helmets.Attach(session);
         phone.Attach(session);
         spawns.Attach(session);
         items.Attach(session);
@@ -595,6 +600,7 @@ sealed class NetRunner : MonoBehaviour
         heldItems?.Detach();
         recovery.Detach();
         vehicleKeys.Detach();
+        helmets.Detach();
         cards.Detach();
         passenger.Detach();
         profiles.Detach();
@@ -757,6 +763,7 @@ sealed class NetRunner : MonoBehaviour
         money.Update();
         payments.Update();
         vehicleKeys.Update();
+        helmets.Update();
         shared.Update();
         spawns.Update();
         items.Update();
@@ -791,6 +798,7 @@ sealed class NetRunner : MonoBehaviour
     public void OnGameReady()
     {
         additionalVehicles.EnsureSecondMoped();
+        helmets.PrepareBeforeRegistry();
         objects.OnGameReady();
         fsms.OnGameReady();
         world.OnGameReady();
@@ -833,6 +841,7 @@ sealed class NetRunner : MonoBehaviour
         recovery.OnGameReady();
         vehicleKeys.OnGameReady();
         payments.OnGameReady();
+        helmets.OnGameReady();
         resync.OnGameReady();
         // Advertise readiness only after every local module has finished native initialization.
         flow.OnGameReady();
@@ -855,6 +864,7 @@ sealed class NetRunner : MonoBehaviour
         passenger.LateUpdate();
         cards.LateUpdate();
         players.LateUpdate(Time.deltaTime);
+        helmets.LateUpdate();
         urination.LateUpdate(Time.deltaTime);
         presentation.LateUpdate();
         septic.LateUpdate();
@@ -888,6 +898,7 @@ sealed class NetRunner : MonoBehaviour
         recovery.OnLevelLoaded();
         resync.OnLevelLoaded();
         vehicleKeys.OnLevelLoaded();
+        helmets.OnLevelLoaded();
         cards.OnLevelLoaded();
         positions.OnLevelLoaded();
         companyStress.OnLevelLoaded();
@@ -1005,6 +1016,7 @@ sealed class NetRunner : MonoBehaviour
     void OnDestroy()
     {
         menu?.Dispose();
+        helmets?.Detach();
         resync?.Detach();
         profiles?.Detach();
         odometers?.Detach();

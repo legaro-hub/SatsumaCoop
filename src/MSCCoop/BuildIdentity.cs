@@ -3,21 +3,27 @@ using System.Reflection;
 
 namespace MSCCoop;
 
-// The build script stamps FileVersion without changing the assembly identity.
-// The same label is shown in-game, negotiated by peers and used in the DLL name.
+// One release version is shown in-game, negotiated by peers and used in the DLL name.
 static class BuildIdentity
 {
     public static readonly string Version = ReadVersion();
     static string ReadVersion()
     {
         var attributes = typeof(BuildIdentity).Assembly.GetCustomAttributes(typeof(AssemblyFileVersionAttribute), false);
-        if (attributes.Length != 1) return "0.3.16-dev";
+        if (attributes.Length != 1) return "dev";
+        return FormatVersion(((AssemblyFileVersionAttribute)attributes[0]).Version);
+    }
+    internal static string FormatVersion(string raw)
+    {
         System.Version value;
-        try { value = new System.Version(((AssemblyFileVersionAttribute)attributes[0]).Version); }
-        catch (ArgumentException) { return "0.3.16-dev"; }
-        catch (FormatException) { return "0.3.16-dev"; }
-        catch (OverflowException) { return "0.3.16-dev"; }
-        string prefix = value.Major + "." + value.Minor + "." + value.Build;
-        return value.Revision > 0 ? prefix + "-b" + value.Revision.ToString("D3", System.Globalization.CultureInfo.InvariantCulture) : prefix + "-dev";
+        try { value = new System.Version(raw); }
+        catch (ArgumentException) { return "dev"; }
+        catch (FormatException) { return "dev"; }
+        catch (OverflowException) { return "dev"; }
+        if (value.Build < 0 || value.Revision != 0) return "dev";
+        string version = value.Major.ToString(System.Globalization.CultureInfo.InvariantCulture) + "." +
+            value.Minor.ToString(System.Globalization.CultureInfo.InvariantCulture) + "." +
+            value.Build.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return raw == version + ".0" && version.Length <= 16 ? version : "dev";
     }
 }

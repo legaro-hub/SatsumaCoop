@@ -61,6 +61,7 @@ sealed class Avatar
     readonly Vector3 modelOffset;
     readonly Quaternion modelRotation;
     readonly int head;
+    readonly NativeHelmetVisual helmetVisual;
     readonly int chest;
     readonly int spineMiddle;
     readonly int[] torsoChain;
@@ -102,10 +103,14 @@ sealed class Avatar
     float corpseHeight;
     TextMesh lifeLabel; string aliveLabel; Color aliveLabelColor;
     public bool Dead => dead;
+    public bool HelmetVisible => helmetVisual != null && helmetVisual.Visible;
+    public int HelmetMeshCount => helmetVisual == null ? 0 : helmetVisual.MeshCount;
+    public void SetHelmet(GameObject nativePhysicalTemplateOrNull) => helmetVisual?.Set(dead ? null : nativePhysicalTemplateOrNull);
     public void SetDead(bool value)
     {
         if (dead == value) return;
         dead = value; corpsePositionReady = corpseGroundReady = false;
+        if (dead) helmetVisual?.Set(null);
         gesture = shown = Gesture.None; gestureWeight = pitch = crouch = lookYaw = 0; kickStarted = float.NegativeInfinity;
         smokeRequested = vomitRequested = false; StopSmoking(); StopUrination();
         if (vomit != null) vomit.Update(Vector3.zero, Vector3.forward, false); clips.Set(Gesture.None);
@@ -285,6 +290,7 @@ sealed class Avatar
         if (chairPose != null) foreach (var pose in chairPose) if (pose.Valid) chairBoneCount++;
         // The head's parent is numbered per walker ("HeadPivot 1", "HeadPivot 2"); the head bone is not.
         head = System.Array.FindIndex(bones, b => b.name == "head");
+        if (head >= 0) helmetVisual = new NativeHelmetVisual(bones[head], root.transform.rotation * Quaternion.Inverse(modelRotation));
         chest = System.Array.FindIndex(bones, b => b.name == "spine_upper");
         spineMiddle = Bone("spine_middle");
 
@@ -733,6 +739,7 @@ sealed class Avatar
 
     public void Destroy()
     {
+        helmetVisual?.Dispose();
         if (vomit != null) vomit.Destroy();
         StopSmoking();
         if (smokeMaterial != null) Object.Destroy(smokeMaterial);

@@ -252,8 +252,17 @@ public sealed class Session
         if (State == SessionState.Idle)
             return;
         BeginMessage(MessageType.Disconnect);
-        Broadcast(Channel.Control);
+        foreach (var peer in connections) SendDisconnect(peer);
         End(EndReason.Left);
+    }
+
+    bool SendDisconnect(Connection peer)
+    {
+        var terminal = transport as IDisconnectTransport;
+        if (terminal == null) return Send(peer, Channel.Control);
+        if (writer.Overflow || writer.Length != 4) return false;
+        peer.Stats.Sent(writer.Length);
+        return terminal.SendDisconnect(peer.Id, sendBuffer, writer.Length);
     }
 
     // Host moderation/backpressure uses the ordinary established-peer cleanup path.
@@ -262,7 +271,7 @@ public sealed class Session
     {
         if(State!=SessionState.Connected||!IsHost||peer==null||!peer.Established||!connections.Contains(peer)||
             peer.Slot==0||peer.Slot>=players.Length||players[peer.Slot]==null||players[peer.Slot].Id!=peer.Id)return false;
-        BeginMessage(MessageType.Disconnect);Send(peer,Channel.Control);
+        BeginMessage(MessageType.Disconnect);SendDisconnect(peer);
         Drop(peer,EndReason.Left);return true;
     }
 

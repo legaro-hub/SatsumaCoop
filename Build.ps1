@@ -1,7 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$GamePath,
-    [string]$Compiler = $env:MSC_CSC_PATH,
-    [ValidateRange(1,65535)][int]$BuildNumber = 15
+    [string]$Compiler = $env:MSC_CSC_PATH
 )
 $ErrorActionPreference = 'Stop'
 $taskProjectRoot = $PSScriptRoot
@@ -22,14 +21,21 @@ $taskMetadata = Join-Path $taskBin 'obj'
 [IO.Directory]::CreateDirectory($taskMetadata) | Out-Null
 $taskAssemblyInfo = Join-Path $taskProjectRoot 'src\MSCCoop\AssemblyInfo.cs'
 $taskAssemblyText = [IO.File]::ReadAllText($taskAssemblyInfo)
-$taskVersion = [regex]::Match($taskAssemblyText, 'AssemblyFileVersion\("(\d+\.\d+\.\d+)\.\d+"\)')
-if (-not $taskVersion.Success) { throw 'AssemblyFileVersion must have four numeric components.' }
-$taskBaseVersion = $taskVersion.Groups[1].Value
-$taskBuildLabel = $taskBaseVersion + '-b' + $BuildNumber.ToString('D3', [Globalization.CultureInfo]::InvariantCulture)
-if ($taskBuildLabel.Length -gt 16) { throw 'Build label exceeds the network version limit.' }
+$taskVersions = [regex]::Matches($taskAssemblyText, 'AssemblyFileVersion\("([^"]+)"\)')
+if ($taskVersions.Count -ne 1) { throw 'Exactly one AssemblyFileVersion is required.' }
+$taskVersion = $null
+if (-not [Version]::TryParse($taskVersions[0].Groups[1].Value, [ref]$taskVersion) -or $taskVersion.Build -lt 0 -or $taskVersion.Revision -ne 0) {
+    throw 'AssemblyFileVersion must be a release version: major.minor.patch.0.'
+}
+$taskReleaseVersion = $taskVersion.ToString(3)
+if ($taskVersions[0].Groups[1].Value -ne ($taskReleaseVersion + '.0')) { throw 'Version components must use canonical decimal notation.' }
+$taskAssemblyVersions = [regex]::Matches($taskAssemblyText, 'AssemblyVersion\("([^"]+)"\)')
+if ($taskAssemblyVersions.Count -ne 1 -or $taskAssemblyVersions[0].Groups[1].Value -ne ($taskReleaseVersion + '.0')) {
+    throw 'AssemblyVersion and AssemblyFileVersion must match.'
+}
+if ($taskReleaseVersion.Length -gt 16) { throw 'Release version exceeds the network version limit.' }
 $taskStampedInfo = Join-Path $taskMetadata 'AssemblyInfo.cs'
-$taskStampedText = $taskAssemblyText.Replace($taskVersion.Value, ('AssemblyFileVersion("' + $taskBaseVersion + '.' + $BuildNumber + '")'))
-[IO.File]::WriteAllText($taskStampedInfo, $taskStampedText, (New-Object Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($taskStampedInfo, $taskAssemblyText, (New-Object Text.UTF8Encoding($false)))
 $taskOutput = Join-Path $taskBin 'SatsumaCoop.dll'
 $taskArgs = @('/nologo','/noconfig','/nostdlib+','/target:library','/runtimeMetadataVersion:v2.0.50727',
     '/langversion:latest','/codepage:65001','/deterministic+','/optimize+','/warn:4','/warnaserror+',
@@ -64,10 +70,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Compilation failed.' }
 $taskAssembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($taskOutput))
 if ($taskAssembly.ImageRuntimeVersion -ne 'v2.0.50727') { throw 'Wrong CLR metadata version.' }
 $taskIdentity = $taskAssembly.GetType('MSCCoop.BuildIdentity', $true)
-if ($taskIdentity.GetField('Version', [Reflection.BindingFlags]'Public,Static').GetValue($null) -ne $taskBuildLabel) {
+if ($taskIdentity.GetField('Version', [Reflection.BindingFlags]'Public,Static').GetValue($null) -ne $taskReleaseVersion) {
     throw 'Compiled network/display version does not match the output filename.'
 }
-$taskNamedOutput = Join-Path $taskBin ('SatsumaCoop-' + $taskBuildLabel + '.dll')
+$taskNamedOutput = Join-Path $taskBin ('SatsumaCoop-' + $taskReleaseVersion + '.dll')
 Copy-Item -LiteralPath $taskOutput -Destination $taskNamedOutput -Force
 Write-Host ('Built: ' + $taskNamedOutput)
 Write-Host ('SHA256: ' + (Get-FileHash -LiteralPath $taskNamedOutput -Algorithm SHA256).Hash)

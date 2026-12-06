@@ -13,7 +13,7 @@ namespace MSCCoop;
 // random UDP cookie over TCP. UDP [id|cookie|channel|payload] is State-only; its
 // endpoint is learned through NAT only with the cookie and the TCP peer's IP.
 // This protocol has no authentication/encryption: use only with a trusted peer.
-sealed class LanTransport : ITransport
+sealed class LanTransport : ITransport, IDisconnectTransport
 {
     public const int DefaultPort = 27250;
     public const ulong HostId = 1;
@@ -43,7 +43,7 @@ sealed class LanTransport : ITransport
         public int InboxCount;
         public readonly Queue<PendingSend> Outbox = new();
         public int QueuedBytes;
-        public bool WriteFailed;
+        public bool WriteFailed, TerminalQueued;
         public int CloseStarted;
     }
     readonly bool isHost;
@@ -111,7 +111,7 @@ sealed class LanTransport : ITransport
             if (length > Protocol.MaxUnreliableBytes) return false;
             var statePeer = Find(peerId);
             var target = isHost ? statePeer?.Udp : (peerId == HostId ? hostUdp : null);
-            if (target == null || statePeer == null || statePeer.Cookie == 0 || statePeer.WriteFailed) return false;
+            if (target == null || statePeer == null || statePeer.Cookie == 0 || statePeer.WriteFailed || statePeer.TerminalQueued) return false;
             WriteULong(frame, 0, LocalId); WriteULong(frame, 8, statePeer.Cookie); frame[16] = (byte)Channel.State;
             Buffer.BlockCopy(data, 0, frame, UdpHeader, length);
             try { return udp.SendTo(frame, length + UdpHeader, SocketFlags.None, target) == length + UdpHeader; }
@@ -122,6 +122,36 @@ sealed class LanTransport : ITransport
         var peer = Find(peerId);
         return peer != null && SendFrame(peer, (byte)channel, data, length);
     }
+    public bool SendDisconnect(ulong peerId, byte[] data, int length)
+    {
+        // Reserved final frame is only available to the exact Session Disconnect.
+        if (disposed || data == null || length != 4 || data.Length < length ||
+            data[0] != (byte)(Protocol.Magic & 255) || data[1] != (byte)(Protocol.Magic >> 8) ||
+            data[2] != Protocol.Version || data[3] != (byte)MessageType.Disconnect) return false;
+        var peer = Find(peerId);
+        if (peer == null || peer.WriteFailed || peer.TerminalQueued) return false;
+        // The socket may already contain the prefix of this ONE frame. Keep its
+        // full byte array and exact offset; discarding that suffix would corrupt
+        // the stream before Disconnect. All remaining frames are not yet begun.
+        PendingSend partial = peer.Outbox.Count == 0 ? null : peer.Outbox.Peek();
+        if (partial != null && partial.Offset == 0) partial = null;
+        peer.Outbox.Clear(); peer.QueuedBytes = 0;
+        if (partial != null)
+        {
+            peer.Outbox.Enqueue(partial);
+            peer.QueuedBytes = partial.Data.Length - partial.Offset;
+        }
+        var copy = new byte[length + TcpHeader];
+        copy[0] = (byte)length; copy[1] = (byte)(length >> 8); copy[2] = (byte)Channel.Control;
+        Buffer.BlockCopy(data, 0, copy, TcpHeader, length);
+        peer.Outbox.Enqueue(new PendingSend { Data = copy }); peer.QueuedBytes += copy.Length;
+        peer.TerminalQueued = true;
+        // Session immediately calls Close. Its existing bounded owner completes
+        // partial + final frame, ShutdownSend, drains unread input, then closes.
+        if (Flush(peer, FlushBudget)) return true;
+        FailWrite(peer); return false;
+    }
+
     public bool Receive(byte[] buffer, out ulong peer, out Channel channel, out int length)
     {
         peer = 0; channel = 0; length = 0;
@@ -282,7 +312,7 @@ sealed class LanTransport : ITransport
     bool SendFrame(Peer peer, byte channel, byte[] data, int length)
     {
         if (length <= 0 || length > Protocol.MaxReliableBytes || data == null || length > data.Length) return false;
-        if (peer.WriteFailed) return false;
+        if (peer.WriteFailed || peer.TerminalQueued) return false;
         if (!Flush(peer, FlushBudget)) { FailWrite(peer); return false; }
         if (peer.Outbox.Count >= MaxQueuedFrames || length + TcpHeader > MaxQueuedBytes - peer.QueuedBytes) return false;
         var copy = new byte[length + TcpHeader];

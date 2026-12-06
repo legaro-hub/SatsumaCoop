@@ -60,7 +60,7 @@ sealed partial class ObjectSync
     }
     public bool IsPhysicsWriterReady(NetObject obj)
     {
-        if (!Active || obj == null) return false;
+        if (!Active || obj == null || IsNativeWearableSuspended(obj)) return false;
         int depth = 0;
         while (obj.AttachedTo != null && depth++ < 16) obj = obj.AttachedTo;
         if (boatRig.Manages(obj)) return obj.Owner.Owner == Local && !obj.Pending && !obj.Proxy;
@@ -69,6 +69,7 @@ sealed partial class ObjectSync
     }
     void ClearAuthority()
     {
+        ClearNativeWearables();
         restoringAuthority=true;ownerDeliveries.Clear();ownerDeliveryCursor=0;ownerDeliveryOverflowPeers.Clear();
         kekmetRig.Clear(); completedTransferTokens.Clear();
         authority.Clear(); authorityBroker = null; authorityFrames.Clear(); physicsReady.Clear();
@@ -93,6 +94,8 @@ sealed partial class ObjectSync
     ObjectAuthoritySeed CaptureAuthoritySeedRaw(NetObject obj)
     {
         if (obj == null || obj.Go == null) return default;
+        if (nativeWearables.TryGetValue(obj, out var worn))
+        { var snapshot = worn.Seed; snapshot.Owner = obj.Owner; snapshot.Time = session.HostTime; return snapshot; }
         if ((Body(obj)==null || obj.Proxy) && authorityFrames.TryGetValue(obj.Id, out var raw) &&
             ObjectAuthorityMessages.SameOwner(raw.Owner, obj.Owner)) return raw;
         var body = Body(obj);
@@ -120,7 +123,7 @@ sealed partial class ObjectSync
     }
     void EnforceAuthority(NetObject obj)
     {
-        if (obj == null || obj.Go == null || boatRig.Manages(obj) || hingeMotions.ContainsKey(obj)) return;
+        if (obj == null || obj.Go == null || IsNativeWearableSuspended(obj) || boatRig.Manages(obj) || hingeMotions.ContainsKey(obj)) return;
         if (session.IsHost && worldReady && !physicsReady.ContainsKey(obj.Id) && !obj.Owner.IsOwned && !obj.Pending &&
             !grantAfterStep.ContainsKey(obj.Id) && !transfers.ContainsKey(obj.Id)) physicsReady[obj.Id]=obj.Owner;
         if (IsPhysicsWriterReady(obj)) return;
@@ -193,7 +196,7 @@ sealed partial class ObjectSync
         var obj = registry.Find(intent.Id);
         if (authorityBroker == null || obj == null) return;
         if(authorityBroker.TryGetReceipt(actor,intent,out var cached)){PublishOwnerCommit(obj,cached);return;}
-        bool permitted = !authorityBroker.IsRetired(actor,intent.RequestSequence) && ClaimPermitted(obj, actor, intent);
+        bool permitted = !IsNativeWearableSuspended(obj) && !authorityBroker.IsRetired(actor,intent.RequestSequence) && ClaimPermitted(obj, actor, intent);
         if(intent.HasSeed&&kekmetRig.Manages(obj)&&!kekmetRig.MatchesFrozenSeed(obj,0,intent.Seed))permitted=false;
         var old = table.Get(intent.Id);
         if(intent.HasSeed && ObjectAuthorityMessages.MatchesSeedContext(intent.Seed,obj.Id,old,actor)) authorityFrames[obj.Id]=intent.Seed;
@@ -219,7 +222,7 @@ sealed partial class ObjectSync
         var obj = registry.Find(intent.Id);
         if (authorityBroker == null || obj == null || obj.HostControlled || boatRig.Manages(obj)) return;
         if(authorityBroker.TryGetReceipt(actor,intent,out var cached)){PublishOwnerCommit(obj,cached);return;}
-        bool permitted = !authorityBroker.IsRetired(actor,intent.RequestSequence) && !cargoSupports.IsBound(obj);
+        bool permitted = !IsNativeWearableSuspended(obj) && !authorityBroker.IsRetired(actor,intent.RequestSequence) && !cargoSupports.IsBound(obj);
         if(intent.HasSeed&&kekmetRig.Manages(obj)&&!kekmetRig.HasFrozen(obj,0,obj.Owner))permitted=false;
         var old = table.Get(obj.Id);
         if(intent.HasSeed && ObjectAuthorityMessages.MatchesSeedContext(intent.Seed,obj.Id,old,actor)) authorityFrames[obj.Id]=intent.Seed;
@@ -405,6 +408,7 @@ sealed partial class ObjectSync
         {
             var obj = registry.Find(id);
             if (obj == null || obj.Go == null || !authority.TryPeekGrant(id, obj.Owner, out var seed)) { grantAfterStep.Remove(id); continue; }
+            if (IsNativeWearableSuspended(obj)) continue;
             if(kekmetRig.Manages(obj)&&!kekmetRig.CanCommitWriter(obj,obj.Owner))continue;
             if(PhysicsWriterDependenciesReady != null && !PhysicsWriterDependenciesReady(obj))continue;
             if(grantPrepared.Add(id))PhysicsWriterPreparing?.Invoke(obj, Local, obj.Owner.Seq);

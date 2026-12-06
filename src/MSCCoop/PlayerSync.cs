@@ -32,6 +32,7 @@ sealed class PlayerSync(ObjectRegistry registry, PassengerSeat passenger)
     readonly float[] observedFrameYaws = new float[Protocol.MaxPlayers];
     readonly uint[] observedFrames = new uint[Protocol.MaxPlayers];
     readonly Avatar[] avatars = new Avatar[Protocol.MaxPlayers];
+    readonly GameObject[] helmetTemplates = new GameObject[Protocol.MaxPlayers];
     readonly PlayerFlags[] flags = new PlayerFlags[Protocol.MaxPlayers];
     readonly uint[] frames = new uint[Protocol.MaxPlayers];
     readonly float[] pitches = new float[Protocol.MaxPlayers];
@@ -67,10 +68,21 @@ sealed class PlayerSync(ObjectRegistry registry, PassengerSeat passenger)
     readonly double[] lastAcceptedTime = new double[Protocol.MaxPlayers];
     readonly bool[] hasAcceptedTime = new bool[Protocol.MaxPlayers];
     readonly bool[] deadPlayers = new bool[Protocol.MaxPlayers];
+    // Called only with the canonical wear state; no local HUD/global helmet flag
+    // is involved. Keep the template while a skin/avatar is being recreated.
+    public void SetRemoteHelmet(byte actor, GameObject nativePhysicalTemplateOrNull)
+    {
+        if (actor >= avatars.Length || session == null || actor == session.LocalSlot) return;
+        helmetTemplates[actor] = deadPlayers[actor] ? null : nativePhysicalTemplateOrNull;
+        avatars[actor]?.SetHelmet(helmetTemplates[actor]);
+    }
+    public bool RemoteHelmetVisible(byte actor) => actor < avatars.Length && avatars[actor] != null && avatars[actor].HelmetVisible;
+    public int RemoteHelmetMeshCount(byte actor) => actor < avatars.Length && avatars[actor] != null ? avatars[actor].HelmetMeshCount : 0;
     public void SetRemoteDead(byte slot, bool dead, double eventHostTime)
     {
         if (slot >= Protocol.MaxPlayers || session == null || slot == session.LocalSlot) return;
         deadPlayers[slot] = dead; buffers[slot].Clear(); frames[slot] = 0;
+        if (dead) { helmetTemplates[slot] = null; avatars[slot]?.SetHelmet(null); }
         hasAcceptedTime[slot] = true; lastAcceptedTime[slot] = System.Math.Max(lastAcceptedTime[slot], eventHostTime);
         avatars[slot]?.SetDead(dead);
     }
@@ -93,6 +105,8 @@ sealed class PlayerSync(ObjectRegistry registry, PassengerSeat passenger)
     public void Attach(Session newSession)
     {
         if (session != null) { session.MessageReceived -= OnMessage; session.PlayerLeft -= OnPlayerLeft; }
+        System.Array.Clear(helmetTemplates, 0, helmetTemplates.Length);
+        foreach (var avatar in avatars) avatar?.SetHelmet(null);
         RemoveKickHooks(); kickGate.Clear(); kickSequence=0;
         session = newSession;
         sendSchedule.Clear();
@@ -262,6 +276,7 @@ sealed class PlayerSync(ObjectRegistry registry, PassengerSeat passenger)
             {
                 avatars[state.Slot] = Avatar.Create(state.Slot, info.Name, state.Look);
                 avatars[state.Slot]?.SetDead(deadPlayers[state.Slot]);
+                avatars[state.Slot]?.SetHelmet(helmetTemplates[state.Slot]);
             }
             buffers[state.Slot].Clear(); hasRenderState[state.Slot] = false;
             frames[state.Slot] = state.Vehicle;
@@ -571,6 +586,7 @@ sealed class PlayerSync(ObjectRegistry registry, PassengerSeat passenger)
     void Remove(byte slot)
     {
         if (slot >= avatars.Length) return;
+        helmetTemplates[slot] = null;
         hasWorldPose[slot] = false; seatedWorldPose[slot] = false; hasRenderState[slot] = false;
         observedFrames[slot] = 0; observedFramePositions[slot] = default(Vec3); observedFrameYaws[slot] = 0;
         hasAcceptedTime[slot] = false; lastAcceptedTime[slot] = 0; deadPlayers[slot] = false;

@@ -1,0 +1,247 @@
+using System;
+using HutongGames.PlayMaker;
+using HutongGames.PlayMaker.Actions;
+using MSCCoop.Net;
+using MSCLoader;
+using UnityEngine;
+
+namespace MSCCoop;
+
+// Scene-local construction only, before ObjectRegistry.Build. Extra physical
+// helmets keep native mesh/collider/body and Use. Their fixed blue/red palette
+// keeps the native Paint variable API but guards every action before Start:
+// its external db_Helmet otherwise points at the white DB. No native DB writes.
+sealed class NativeHelmetSetup
+{
+    readonly ObjectRegistry registry;
+    readonly GameObject[] items = new GameObject[HelmetCatalogue.Count];
+    readonly PlayMakerFSM[] uses = new PlayMakerFSM[HelmetCatalogue.Count];
+    readonly Material[] colors = new Material[2];
+    bool cleanupQueued;
+    public NativeHelmetBinding Binding { get; private set; }
+    public PlayMakerFSM Logic { get; private set; }
+    public FsmBool LocalWorn { get; private set; }
+    public bool Ready { get; private set; }
+    public bool DefaultPositionsReady { get; private set; }
+    public string Failure { get; private set; } = "Не подготовлено";
+    public GameObject Item(HelmetId id) => HelmetCatalogue.ValidId(id) ? items[(int)id - 1] : null;
+    public PlayMakerFSM Use(HelmetId id) => HelmetCatalogue.ValidId(id) ? uses[(int)id - 1] : null;
+    public NativeHelmetSetup(ObjectRegistry registry) { this.registry = registry; }
+    public void DisableForLoad(string reason) { DefaultPositionsReady = false; Failure = reason; }
+
+    public bool Prepare(bool requireSafeDefaults = true)
+    {
+        if (cleanupQueued) return false;
+        if (Ready) return true;
+        if (Application.loadedLevelName != "GAME") return false;
+        try
+        {
+            GameObject original = null; Transform garageTable = null, uncle = null;
+            foreach (Transform t in Resources.FindObjectsOfTypeAll(typeof(Transform)))
+            {
+                if (t == null || t.gameObject.hideFlags != HideFlags.None) continue;
+                string path = PathOf(t);
+                if (path == "ITEMS/helmet(itemx)") original = t.gameObject;
+                else if (path == NativeHelmetBinding.LogicPath) Logic = t.GetComponent<PlayMakerFSM>();
+                else if (path == "YARD/Building/Garage/garage_table") garageTable = t;
+                else if (path == "YARD/UNCLE") uncle = t;
+            }
+            if (original == null || Logic == null || garageTable == null || uncle == null)
+                return Fail("Не найдены штатные шлем/Logic/гараж/дядя");
+            var originalUse = original.GetPlayMaker("Use");
+            if (!UseProfile(originalUse, Logic) || !PhysicalProfile(original)) return Fail("Не совпал штатный физический/Use профиль");
+            LocalWorn = PlayMakerGlobals.Instance.Variables.FindFsmBool("PlayerHelmet");
+            if (LocalWorn == null) return Fail("Не найдено штатное локальное состояние PlayerHelmet");
+            bool nativeIdle = !LocalWorn.Value && Logic.ActiveStateName == "Wait";
+            // These are serialized native landmark positions. Reject another scene
+            // layout instead of silently putting a helmet in an unrelated building.
+            if ((uncle.position - new Vector3(31.6399994f, 0, -39.9799995f)).sqrMagnitude > .01f)
+                return Fail("Изменился исходный ориентир дома дяди");
+            var blue = original.transform.position; var red = blue;
+            DefaultPositionsReady = nativeIdle && (!requireSafeDefaults || TryBluePosition(garageTable, out blue) && TryRedPosition(out red));
+            // Placement is affected by local loose objects, unlike the native
+            // profile. Keep the same three registered IDs on every peer even
+            // when the host cannot safely activate the extras this load.
+            if (!DefaultPositionsReady) { blue = red = original.transform.position; }
+            items[0] = original; uses[0] = originalUse;
+            Create(1, blue, new Color(.08f, .22f, .75f, 1));
+            Create(2, red, new Color(.75f, .055f, .035f, 1));
+            string reason;
+            if (!NativeHelmetBinding.TryBind(Logic, items, LocalWorn, out var binding, out reason)) return Fail(reason);
+            Binding = binding;
+            for (byte id = 2; id <= HelmetCatalogue.Count; id++) registry.AddSpawned(HelmetCatalogue.Key((HelmetId)id), items[id - 1]);
+            Ready = true; Failure = DefaultPositionsReady ? "" : nativeIdle ?
+                "Нет безопасной опоры для новых шлемов; общие шлемы отключены на эту загрузку" :
+                "Штатный шлем ещё надет или идёт его анимация; общие шлемы отключены у хоста на эту загрузку";
+            if (!DefaultPositionsReady) ModConsole.Warning("Кооператив: " + Failure);
+            return true;
+        }
+        catch (Exception e) { return Fail(e.Message); }
+    }
+    void Create(int index, Vector3 position, Color color)
+    {
+        // Unity has no inactive-clone overload here. Clone the temporarily
+        // inactive native source so a copied Paint/Use cannot receive OnEnable
+        // before its guards. Restore the original within this same call.
+        GameObject copy; bool originalActive = items[0].activeSelf;
+        try { items[0].SetActive(false); copy = (GameObject)UnityEngine.Object.Instantiate(items[0]); }
+        finally { items[0].SetActive(originalActive); }
+        items[index] = copy; copy.SetActive(false);
+        copy.name = index == 1 ? "helmet coop blue(itemx)" : "helmet coop red(itemx)";
+        copy.transform.SetParent(items[0].transform.parent, false);
+        var use = copy.GetPlayMaker("Use"); var paint = copy.GetPlayMaker("Paint");
+        if (use == null || paint == null || ReferenceEquals(use.Fsm, uses[0].Fsm) || ReferenceEquals(use.FsmVariables, uses[0].FsmVariables) || use.Fsm.Started || paint.Fsm.Started)
+            throw new InvalidOperationException("Копия шлема запущена до защиты или разделяет FSM");
+        if (!use.Fsm.Initialized) use.Fsm.Init(use);
+        if (!UseProfile(use, Logic)) throw new InvalidOperationException("Не совпал профиль Use копии шлема");
+        foreach (var state in use.FsmStates)
+        {
+            var source = uses[0].GetState(state.Name);
+            if (source == null || ReferenceEquals(source.Actions, state.Actions)) throw new InvalidOperationException("Общий массив действий шлема");
+            for (int i = 0; i < state.Actions.Length; i++)
+                if (i >= source.Actions.Length || ReferenceEquals(source.Actions[i], state.Actions[i])) throw new InvalidOperationException("Общее действие шлема");
+        }
+        // There are no variables or internal item references in this native Use.
+        // Its only external receiver must be this process's LOCAL native Logic.
+        ((SendEventByName)use.GetState("State 3").Actions[0]).eventTarget.gameObject.GameObject.Value = Logic.gameObject;
+        GuardFixedPaint(paint, copy);
+        var shell = copy.transform.Find("helmet_shell").GetComponent<MeshRenderer>();
+        colors[index - 1] = new Material(shell.sharedMaterial); colors[index - 1].color = color;
+        shell.sharedMaterial = colors[index - 1];
+        copy.transform.position = position; copy.transform.rotation = items[0].transform.rotation;
+        var body = copy.GetComponent<Rigidbody>(); body.velocity = body.angularVelocity = Vector3.zero;
+        uses[index] = use;
+        // Caller installs the wear interceptor before activating the copies.
+    }
+    sealed class FixedPaintAction : FsmStateAction { public override void OnEnter() { Finish(); } }
+    static void GuardFixedPaint(PlayMakerFSM paint, GameObject copy)
+    {
+        if (!paint.Fsm.Initialized) paint.Fsm.Init(paint);
+        if (paint.FsmStates.Length != 6 || paint.FsmVariables.FindFsmGameObject("db_Helmet") == null ||
+            paint.FsmVariables.FindFsmGameObject("ThisPart") == null || paint.FsmVariables.FindFsmObject("MeshRenderer") == null ||
+            paint.FsmVariables.FindFsmColor("Color") == null || paint.FsmVariables.FindFsmInt("PaintType") == null)
+            throw new InvalidOperationException("Не совпал Paint API дополнительного шлема");
+        foreach (var spec in new[]{"Set color:SetProperty,Wait", "Paint type:IntCompare,IntCompare,IntCompare,IntCompare", "Regular:SetMaterial", "Matte:SetMaterial", "State 2:SetFsmColor,SetFsmInt", "State 1:"})
+        {
+            var pair = spec.Split(':'); var state = paint.GetState(pair[0]);
+            var names = pair[1].Length == 0 ? new string[0] : pair[1].Split(',');
+            if (state == null || state.Actions.Length != names.Length) throw new InvalidOperationException("Не совпало состояние Paint копии");
+            var guarded = new FsmStateAction[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (state.Actions[i] == null || state.Actions[i].GetType().Name != names[i]) throw new InvalidOperationException("Не совпало действие Paint копии");
+                var action = new FixedPaintAction { Enabled = state.Actions[i].Enabled }; action.Init(state); guarded[i] = action;
+            }
+            state.Actions = guarded;
+        }
+        paint.FsmVariables.FindFsmGameObject("db_Helmet").Value = null;
+        paint.FsmVariables.FindFsmGameObject("ThisPart").Value = copy.transform.Find("helmet_shell").gameObject;
+        paint.FsmVariables.FindFsmObject("MeshRenderer").Value = copy.transform.Find("helmet_shell").GetComponent<MeshRenderer>();
+    }
+    public void ActivateCopies() { if (Ready && DefaultPositionsReady) for (int i = 1; i < items.Length; i++) if (items[i] != null) items[i].SetActive(true); }
+    bool Fail(string reason)
+    {
+        Failure = reason; Cleanup(); Failure = reason;
+        ModConsole.Warning("Кооператив: дополнительные шлемы отключены: " + reason); return false;
+    }
+    public void Cleanup()
+    {
+        if (cleanupQueued) { if (Logic == null || Application.loadedLevelName != "GAME") CleanupNow(); return; }
+        if (Ready && Binding != null && Binding.Selected > HelmetId.White && !Binding.Ready && Logic != null &&
+            Logic.gameObject.activeInHierarchy && Application.loadedLevelName == "GAME")
+        {
+            // A selected extra must survive its native removal animation even
+            // if the session/runner ends. Do not leave Logic.Helmet dangling.
+            cleanupQueued = true; Binding.TryStartRemove();
+            var pending = Logic.gameObject.AddComponent<DeferredCleanup>(); pending.Owner = this;
+            return;
+        }
+        CleanupNow();
+    }
+    sealed class DeferredCleanup : MonoBehaviour
+    {
+        public NativeHelmetSetup Owner;
+        PlayMakerFSM resettingUse; FsmTransition[] originalGlobals;
+        void Update()
+        {
+            if (Owner == null || Owner.Logic == null) { Owner?.CleanupNow(); UnityEngine.Object.Destroy(this); return; }
+            if (resettingUse != null)
+            {
+                if (resettingUse.ActiveStateName != "Wait player") return;
+                resettingUse.Fsm.GlobalTransitions = originalGlobals;
+                Owner.CleanupNow(); UnityEngine.Object.Destroy(this); return;
+            }
+            Owner.Binding.TryStartRemove();
+            if (!Owner.Binding.Ready) return;
+            Owner.Binding.TryRestoreDefault();
+            var originalUse = Owner.uses[0];
+            if (originalUse != null && originalUse.Fsm.Started && originalUse.ActiveStateName == "State 3")
+            {
+                resettingUse = originalUse; originalGlobals = originalUse.Fsm.GlobalTransitions;
+                originalUse.AddSharedGlobalTransition("SATSUMACOOP_HELMET_CLEANUP_WAIT", "Wait player");
+                originalUse.SendEvent("SATSUMACOOP_HELMET_CLEANUP_WAIT"); return;
+            }
+            Owner.CleanupNow(); UnityEngine.Object.Destroy(this);
+        }
+    }
+    void CleanupNow()
+    {
+        cleanupQueued = false;
+        Binding?.TryRestoreDefault();
+        Binding?.DetachNativeGate();
+        for (int i = 1; i < items.Length; i++)
+        {
+            if (items[i] != null) { items[i].SetActive(false); UnityEngine.Object.Destroy(items[i]); }
+            items[i] = null;
+        }
+        foreach (var material in colors) if (material != null) UnityEngine.Object.Destroy(material);
+        Array.Clear(colors, 0, colors.Length); Array.Clear(items, 0, items.Length); Array.Clear(uses, 0, uses.Length);
+        Binding = null; Logic = null; LocalWorn = null; Ready = DefaultPositionsReady = false;
+    }
+    static bool PhysicalProfile(GameObject item) => item.GetComponent<Rigidbody>() != null && item.GetComponent<MeshCollider>() != null &&
+        item.transform.Find("helmet_shell")?.GetComponent<MeshFilter>()?.sharedMesh != null &&
+        item.transform.Find("helmet_lining")?.GetComponent<MeshFilter>()?.sharedMesh != null &&
+        item.transform.Find("VisorPivot/helmet_visor")?.GetComponent<MeshFilter>()?.sharedMesh != null;
+    static bool UseProfile(PlayMakerFSM use, PlayMakerFSM logic)
+    {
+        if (use == null || !use.Fsm.Initialized || use.FsmVariables.GameObjectVariables.Length != 0 || use.FsmStates.Length != 5) return false;
+        foreach (var pair in new[]{"Wait player:2", "Wait button:3", "State 1:1", "State 2:1", "State 3:1"})
+        {
+            var fields = pair.Split(':'); var state = use.GetState(fields[0]);
+            if (state == null || state.Actions.Length != int.Parse(fields[1])) return false;
+        }
+        var entry = use.GetState("State 3").Actions[0] as SendEventByName;
+        return entry != null && entry.Enabled && !entry.everyFrame && entry.sendEvent != null && !entry.sendEvent.UseVariable && entry.sendEvent.Value == "EQUIP" &&
+            entry.eventTarget != null && entry.eventTarget.gameObject?.GameObject?.Value == logic.gameObject && entry.eventTarget.fsmName?.Value == "Logic";
+    }
+    static bool TryBluePosition(Transform table, out Vector3 position)
+    {
+        position = Vector3.zero; var colliders = table.GetComponentsInChildren<Collider>(true);
+        foreach (var collider in colliders)
+        {
+            if (collider == null || collider.isTrigger || collider.attachedRigidbody != null || collider.bounds.size.x < .5f) continue;
+            var box = collider.bounds; var candidate = new Vector3(box.center.x, box.max.y + .28f, box.center.z);
+            if (Clear(candidate)) { position = candidate; return true; }
+        }
+        return false;
+    }
+    static bool TryRedPosition(out Vector3 position)
+    {
+        // Native holiday-present initial world center is (26.865,.308,-36.289).
+        // Probe the ground half a metre beside it; its saved movable pose is not an anchor.
+        position = Vector3.zero;
+        foreach (var hit in Physics.RaycastAll(new Vector3(27.4f, 3f, -36.289f), Vector3.down, 5f))
+        {
+            if (hit.collider == null || hit.collider.isTrigger || hit.rigidbody != null || hit.normal.y < .65f) continue;
+            var candidate = hit.point + Vector3.up * .28f;
+            if (Clear(candidate)) { position = candidate; return true; }
+        }
+        return false;
+    }
+    static bool Clear(Vector3 point)
+    {
+        foreach (var collider in Physics.OverlapSphere(point, .22f)) if (collider != null && !collider.isTrigger) return false;
+        return true;
+    }
+    static string PathOf(Transform item) { string path = item.name; while (item.parent != null) { item = item.parent; path = item.name + "/" + path; } return path; }
+}
