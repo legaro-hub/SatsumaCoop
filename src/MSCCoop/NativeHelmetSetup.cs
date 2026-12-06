@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using HutongGames.PlayMaker;
 using HutongGames.PlayMaker.Actions;
 using MSCCoop.Net;
@@ -13,6 +14,7 @@ namespace MSCCoop;
 // its external db_Helmet otherwise points at the white DB. No native DB writes.
 sealed class NativeHelmetSetup
 {
+    const float PlacementRadius = .22f;
     readonly ObjectRegistry registry;
     readonly GameObject[] items = new GameObject[HelmetCatalogue.Count];
     readonly PlayMakerFSM[] uses = new PlayMakerFSM[HelmetCatalogue.Count];
@@ -50,6 +52,7 @@ sealed class NativeHelmetSetup
                 return Fail("Не найдены штатные шлем/Logic/гараж/дядя");
             var originalUse = original.GetPlayMaker("Use");
             if (!UseProfile(originalUse, Logic) || !PhysicalProfile(original)) return Fail("Не совпал штатный физический/Use профиль");
+            if (!PlacementSphereCovers(original)) return Fail("Размер или масштаб штатного шлема не подходит для проверки места");
             LocalWorn = PlayMakerGlobals.Instance.Variables.FindFsmBool("PlayerHelmet");
             if (LocalWorn == null) return Fail("Не найдено штатное локальное состояние PlayerHelmet");
             bool nativeIdle = !LocalWorn.Value && Logic.ActiveStateName == "Wait";
@@ -58,7 +61,17 @@ sealed class NativeHelmetSetup
             if ((uncle.position - new Vector3(31.6399994f, 0, -39.9799995f)).sqrMagnitude > .01f)
                 return Fail("Изменился исходный ориентир дома дяди");
             var blue = original.transform.position; var red = blue;
-            DefaultPositionsReady = nativeIdle && (!requireSafeDefaults || TryBluePosition(garageTable, out blue) && TryRedPosition(out red));
+            string blueReason = "проверка не требуется", redReason = blueReason;
+            bool blueReady = true, redReady = true;
+            if (nativeIdle && requireSafeDefaults)
+            {
+                // This cache exists for this synchronous Prepare only. A later
+                // load cannot reuse geometry or transforms from this scene.
+                var probe = new PlacementProbe();
+                blueReady = TryBluePosition(garageTable, probe, out blue, out blueReason);
+                redReady = TryRedPosition(probe, out red, out redReason);
+            }
+            DefaultPositionsReady = nativeIdle && (!requireSafeDefaults || blueReady && redReady);
             // Placement is affected by local loose objects, unlike the native
             // profile. Keep the same three registered IDs on every peer even
             // when the host cannot safely activate the extras this load.
@@ -71,7 +84,7 @@ sealed class NativeHelmetSetup
             Binding = binding;
             for (byte id = 2; id <= HelmetCatalogue.Count; id++) registry.AddSpawned(HelmetCatalogue.Key((HelmetId)id), items[id - 1]);
             Ready = true; Failure = DefaultPositionsReady ? "" : nativeIdle ?
-                "Нет безопасной опоры для новых шлемов; общие шлемы отключены на эту загрузку" :
+                "Синий шлем: " + blueReason + "; красный шлем: " + redReason + "; общие шлемы отключены на эту загрузку" :
                 "Штатный шлем ещё надет или идёт его анимация; общие шлемы отключены у хоста на эту загрузку";
             if (!DefaultPositionsReady) ModConsole.Warning("Кооператив: " + Failure);
             return true;
@@ -214,34 +227,128 @@ sealed class NativeHelmetSetup
         return entry != null && entry.Enabled && !entry.everyFrame && entry.sendEvent != null && !entry.sendEvent.UseVariable && entry.sendEvent.Value == "EQUIP" &&
             entry.eventTarget != null && entry.eventTarget.gameObject?.GameObject?.Value == logic.gameObject && entry.eventTarget.fsmName?.Value == "Logic";
     }
-    static bool TryBluePosition(Transform table, out Vector3 position)
+    static bool TryBluePosition(Transform table, PlacementProbe probe, out Vector3 position, out string reason)
     {
-        position = Vector3.zero; var colliders = table.GetComponentsInChildren<Collider>(true);
+        position = Vector3.zero; reason = "не найдена статическая опора гаражного стола";
+        var colliders = table.GetComponentsInChildren<Collider>(true);
         foreach (var collider in colliders)
         {
             if (collider == null || collider.isTrigger || collider.attachedRigidbody != null || collider.bounds.size.x < .5f) continue;
             var box = collider.bounds; var candidate = new Vector3(box.center.x, box.max.y + .28f, box.center.z);
-            if (Clear(candidate)) { position = candidate; return true; }
+            if (Clear(candidate, probe, out reason)) { position = candidate; reason = "место найдено"; return true; }
         }
         return false;
     }
-    static bool TryRedPosition(out Vector3 position)
+    static bool TryRedPosition(PlacementProbe probe, out Vector3 position, out string reason)
     {
         // Native holiday-present initial world center is (26.865,.308,-36.289).
         // Probe the ground half a metre beside it; its saved movable pose is not an anchor.
-        position = Vector3.zero;
+        position = Vector3.zero; reason = "не найдена статическая опора рядом с подарком";
         foreach (var hit in Physics.RaycastAll(new Vector3(27.4f, 3f, -36.289f), Vector3.down, 5f))
         {
             if (hit.collider == null || hit.collider.isTrigger || hit.rigidbody != null || hit.normal.y < .65f) continue;
             var candidate = hit.point + Vector3.up * .28f;
-            if (Clear(candidate)) { position = candidate; return true; }
+            if (Clear(candidate, probe, out reason)) { position = candidate; reason = "место найдено"; return true; }
         }
         return false;
     }
-    static bool Clear(Vector3 point)
+    static bool Clear(Vector3 point, PlacementProbe probe, out string reason)
     {
-        foreach (var collider in Physics.OverlapSphere(point, .22f)) if (collider != null && !collider.isTrigger) return false;
+        reason = "";
+        var overlaps = Physics.OverlapSphere(point, PlacementRadius);
+        if (overlaps.Length > 64) { reason = "слишком много препятствий для проверки"; return false; }
+        foreach (var collider in overlaps)
+        {
+            if (collider == null || collider.isTrigger) continue;
+            // No collider is ignored, including the selected support. Primitive,
+            // moving, convex and unreadable obstacles retain the old guard.
+            var mesh = collider as MeshCollider;
+            if (mesh == null) { reason = "место занято: " + collider.name; return false; }
+            if (!probe.ClearMesh(mesh, point, out reason)) return false;
+        }
         return true;
+    }
+    static bool SupportedScale(Transform transform)
+    {
+        for (var current = transform; current != null; current = current.parent)
+        {
+            var scale = current.localScale;
+            if (!Finite(scale.x) || !Finite(scale.y) || !Finite(scale.z) || scale.x <= 0 || scale.y <= 0 || scale.z <= 0 ||
+                Mathf.Abs(scale.x - scale.y) > .0001f || Mathf.Abs(scale.x - scale.z) > .0001f) return false;
+        }
+        return true;
+    }
+    static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+    static bool PlacementSphereCovers(GameObject original)
+    {
+        var collider = original.GetComponent<MeshCollider>(); var mesh = collider.sharedMesh;
+        if (mesh == null || !mesh.isReadable || mesh.vertexCount < 3 || mesh.vertexCount > 256 || !SupportedScale(original.transform)) return false;
+        var matrix = original.transform.localToWorldMatrix;
+        var points = mesh.vertices;
+        if (points.Length != mesh.vertexCount) return false;
+        foreach (var vertex in points)
+        {
+            var offset = matrix.MultiplyVector(vertex);
+            if (!Finite(offset.x) || !Finite(offset.y) || !Finite(offset.z) || offset.sqrMagnitude > (PlacementRadius - .005f) * (PlacementRadius - .005f)) return false;
+        }
+        return true;
+    }
+    sealed class PlacementProbe
+    {
+        sealed class Cached
+        { public Mesh Mesh; public Matrix4x4 Matrix; public HelmetPlacementPlan Plan; public string Failure; public int IndexCount; }
+        const int MaxMeshes = 8, MaxTotalVertices = 131072, MaxTotalIndices = 786432;
+        const long MaxTriangleWork = 4 * 1024 * 1024;
+        readonly Dictionary<MeshCollider, Cached> cache = new();
+        int vertices, indices; long triangleWork;
+        public bool ClearMesh(MeshCollider collider, Vector3 position, out string reason)
+        {
+            reason = "";
+            if (collider.attachedRigidbody != null || collider.convex || !SupportedScale(collider.transform))
+            { reason = "неподдерживаемое препятствие: " + collider.name; return false; }
+            var mesh = collider.sharedMesh; var matrix = collider.transform.localToWorldMatrix;
+            if (!cache.TryGetValue(collider, out var saved))
+            {
+                if (cache.Count >= MaxMeshes) { reason = "превышен предел сеток проверки"; return false; }
+                saved = new Cached { Mesh = mesh, Matrix = matrix }; cache.Add(collider, saved);
+                try
+                {
+                    if (mesh == null || !mesh.isReadable || mesh.vertexCount < 3 || mesh.vertexCount > HelmetPlacementPlan.MaxVertices ||
+                        mesh.vertexCount > MaxTotalVertices - vertices || mesh.subMeshCount < 1 || mesh.subMeshCount > 8)
+                        saved.Failure = "сетка недоступна или превышает предел проверки";
+                    else
+                    {
+                        // Vertex count is bounded before either native array is
+                        // read. Unity 5 has no index-count API; this local scene
+                        // array is bounded immediately after that one read.
+                        vertices += mesh.vertexCount;
+                        var points = mesh.vertices; var triangles = mesh.triangles;
+                        if (points.Length != mesh.vertexCount || triangles.Length > HelmetPlacementPlan.MaxIndices || triangles.Length > MaxTotalIndices - indices)
+                            saved.Failure = "неверный размер сетки препятствия";
+                        else
+                        {
+                            indices += triangles.Length;
+                            var world = new Vec3[points.Length];
+                            for (int i = 0; i < world.Length; i++)
+                            { var point = matrix.MultiplyPoint3x4(points[i]); world[i] = new Vec3(point.x, point.y, point.z); }
+                            HelmetPlacementPlan.TryCreate(world, triangles, out saved.Plan, out saved.Failure);
+                            saved.IndexCount = triangles.Length;
+                        }
+                    }
+                }
+                catch (Exception e) { saved.Failure = "геометрия не прочитана: " + e.GetType().Name; }
+            }
+            for (int row = 0; row < 4; row++) for (int column = 0; column < 4; column++)
+                if (matrix[row, column] != saved.Matrix[row, column]) { reason = "преобразование препятствия изменилось"; return false; }
+            if (mesh != saved.Mesh || saved.Plan == null) { reason = saved.Failure ?? "геометрия препятствия изменилась"; return false; }
+            // One distance pass plus at most 26 escape rays per triangle.
+            long work = 9L * saved.IndexCount;
+            if (work > MaxTriangleWork - triangleWork) { reason = "превышен общий предел проверки геометрии"; return false; }
+            triangleWork += work;
+            if (!saved.Plan.ClearSphere(new Vec3(position.x, position.y, position.z), PlacementRadius, out reason))
+            { reason = collider.name + ": " + reason; return false; }
+            return true;
+        }
     }
     static string PathOf(Transform item) { string path = item.name; while (item.parent != null) { item = item.parent; path = item.name + "/" + path; } return path; }
 }
