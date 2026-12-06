@@ -38,7 +38,7 @@ sealed class CoopMenu(NetRunner runner)
     GUIStyle header, dim, notice, lookButton;
     GUIStyle menuTitle, menuText, menuButton, menuField, menuSmall, rosterName, rosterDetail, rosterStatus, connectionButton, connectionHint;
     GUIStyle lobbyButton, summerOption, summerSelected, summerHint, campaignField;
-    Texture2D menuBrown, menuHover, menuPressed;
+    Texture2D menuBrown, menuHover, menuPressed, menuPixel;
     bool hubOpen, launching, nameLoaded;
     float slide;
     RenderTexture originalMenu;
@@ -117,6 +117,7 @@ sealed class CoopMenu(NetRunner runner)
         if (menuBrown != null) UnityEngine.Object.Destroy(menuBrown);
         if (menuHover != null) UnityEngine.Object.Destroy(menuHover);
         if (menuPressed != null) UnityEngine.Object.Destroy(menuPressed);
+        if (menuPixel != null) UnityEngine.Object.Destroy(menuPixel);
         if (font != null) UnityEngine.Object.Destroy(font);
     }
 
@@ -429,31 +430,32 @@ sealed class CoopMenu(NetRunner runner)
     {
         CreateStyles();
         if (menuTitle != null) return;
-        menuBrown = Swatch(new Color(.16f, .13f, .08f, 1f));
-        menuHover = Swatch(new Color(.30f, .26f, .15f));
-        menuPressed = Swatch(new Color(.10f, .09f, .05f));
+        menuBrown = Swatch(new Color(.07f, .075f, .06f, 1f));
+        menuPixel = Swatch(Color.white);
+        menuHover = Swatch(new Color(.72f, .57f, .16f, .18f));
+        menuPressed = Swatch(new Color(.72f, .57f, .16f, .12f));
         menuTitle = new GUIStyle(header) { fontSize = 31, fontStyle = FontStyle.BoldAndItalic, richText = false };
         menuTitle.normal.textColor = new Color(1f, .88f, .16f);
         menuText = new GUIStyle(dim) { fontSize = 20, richText = false };
         menuText.normal.textColor = new Color(.96f, .91f, .72f);
         menuSmall = new GUIStyle(menuText) { fontSize = 16 };
-        menuButton = new GUIStyle(GUI.skin.button) { font = font, fontSize = 21, fontStyle = FontStyle.BoldAndItalic, richText = false, alignment = TextAnchor.MiddleCenter, wordWrap = true, padding = new RectOffset(12,12,8,8) };
+        menuButton = new GUIStyle(GUI.skin.button) { font = font, fontSize = 19, fontStyle = FontStyle.BoldAndItalic, richText = false, alignment = TextAnchor.MiddleCenter, wordWrap = true, padding = new RectOffset(12,12,8,8) };
         menuButton.normal.background = menuBrown; menuButton.normal.textColor = menuTitle.normal.textColor;
         menuButton.hover.background = menuHover; menuButton.hover.textColor = Color.white;
         menuButton.active.background = menuPressed; menuButton.active.textColor = menuTitle.normal.textColor;
-        menuButton.normal.background = null; menuButton.hover.background = null; menuButton.active.background = null;
+        menuButton.normal.background = null; menuButton.hover.background = menuHover; menuButton.active.background = menuPressed;
         menuButton.onNormal = menuButton.normal; menuButton.onHover = menuButton.hover; menuButton.onActive = menuButton.active;
         menuField = new GUIStyle(GUI.skin.textField) { font = font, fontSize = 24, fontStyle = FontStyle.BoldAndItalic, richText = false, border = new RectOffset(0,0,0,0), padding = new RectOffset(0,0,7,7) };
         foreach (var state in new[] { menuField.normal, menuField.hover, menuField.active, menuField.focused, menuField.onNormal, menuField.onHover, menuField.onActive, menuField.onFocused })
         { state.background = null; state.textColor = menuTitle.normal.textColor; }
-        rosterName = new GUIStyle(menuText) { fontSize = 20, fontStyle = FontStyle.BoldAndItalic, wordWrap = false, clipping = TextClipping.Clip };
+        rosterName = new GUIStyle(menuText) { fontSize = 18, fontStyle = FontStyle.BoldAndItalic, wordWrap = false, clipping = TextClipping.Clip };
         rosterName.normal.textColor = menuTitle.normal.textColor;
         rosterDetail = new GUIStyle(menuSmall) { fontSize = 14, wordWrap = false, clipping = TextClipping.Clip };
         rosterDetail.normal.textColor = new Color(.71f,.72f,.66f);
         rosterStatus = new GUIStyle(rosterDetail) { alignment = TextAnchor.MiddleRight };
-        connectionButton = new GUIStyle(menuButton) { fontSize = 19, alignment = TextAnchor.MiddleLeft, padding = new RectOffset(0,0,6,6) };
-        connectionHint = new GUIStyle(menuSmall) { fontSize = 16, wordWrap = true };
-        lobbyButton = new GUIStyle(menuButton) { fontSize = 19, padding = new RectOffset(8,8,4,4) };
+        connectionButton = new GUIStyle(menuButton) { fontSize = 18, alignment = TextAnchor.MiddleLeft, padding = new RectOffset(0,0,6,6) };
+        connectionHint = new GUIStyle(menuSmall) { fontSize = 15, wordWrap = true };
+        lobbyButton = new GUIStyle(menuButton) { fontSize = 17, padding = new RectOffset(8,8,4,4) };
         summerOption = new GUIStyle(lobbyButton) { fontSize = 18, wordWrap = false };
         summerOption.normal.textColor = menuText.normal.textColor;
         summerSelected = new GUIStyle(summerOption);
@@ -472,6 +474,19 @@ sealed class CoopMenu(NetRunner runner)
         texture.SetPixel(0,0,colour); texture.Apply();
         texture.hideFlags = HideFlags.HideAndDontSave;
         return texture;
+    }
+
+    void Surface(Rect area, Color color)
+    {
+        var previous = GUI.color;
+        GUI.color = new Color(previous.r * color.r, previous.g * color.g, previous.b * color.b, previous.a * color.a);
+        GUI.DrawTexture(area, menuPixel); GUI.color = previous;
+    }
+
+    void FieldLine(Rect area, string control)
+    {
+        bool focused = GUI.GetNameOfFocusedControl() == control;
+        Surface(area, new Color(1f, .88f, .16f, focused ? .8f : .25f));
     }
 
     void DrawMainMenu()
@@ -503,25 +518,33 @@ sealed class CoopMenu(NetRunner runner)
         var oldCursor = GUI.skin.settings.cursorColor; var oldSelection = GUI.skin.settings.selectionColor;
         GUI.skin.settings.cursorColor = menuTitle.normal.textColor;
         GUI.skin.settings.selectionColor = new Color(.72f,.57f,.10f,.45f);
+        if (Event.current.type == EventType.KeyDown && Event.current.keyCode == KeyCode.Escape && showConnection)
+        { showConnection = false; Event.current.Use(); }
         if(showConnection)DrawConnectionDrawer(virtualWidth);
         else
         {
-            // Replaces the original palette, music import and screenshot block.
+            Surface(new Rect(24, 488, virtualWidth-48, 220), new Color(.035f, .04f, .03f, .78f));
+            Surface(new Rect(48, 488, virtualWidth-96, 1), new Color(1f, .88f, .16f, .35f));
+            Surface(new Rect(282, 508, 1, 180), new Color(1f, .88f, .16f, .12f));
+            Surface(new Rect(virtualWidth-286, 508, 1, 180), new Color(1f, .88f, .16f, .12f));
             if (!nameLoaded) { name=runner.PlayerName; nameLoaded=true; }
-            GUI.Label(new Rect(60,519,225,28),"Ник",menuSmall);
+            GUI.Label(new Rect(48,504,220,24),"НИК",rosterDetail);
             GUI.SetNextControlName("CoopNickname");
-            string nextName=GUI.TextField(new Rect(60,549,225,42),name,Protocol.MaxNameChars,menuField);
+            string nextName=GUI.TextField(new Rect(48,527,220,37),name,Protocol.MaxNameChars,menuField);
+            FieldLine(new Rect(48,565,220,1), "CoopNickname");
             if(nextName!=name){name=nextName;var selected=nextName;pending=()=>runner.PlayerName=selected;}
-            if(GUI.Button(new Rect(58,598,35,38),"◀",menuButton))pending=()=>runner.PlayerLook=(byte)((runner.PlayerLook+PlayerLooks.Names.Length-1)%PlayerLooks.Names.Length);
-            GUI.Label(new Rect(97,606,155,40),PlayerLooks.Names[runner.PlayerLook],menuSmall);
-            if(GUI.Button(new Rect(251,598,35,38),"▶",menuButton))pending=()=>runner.PlayerLook=(byte)((runner.PlayerLook+1)%PlayerLooks.Names.Length);
-            if(GUI.Button(new Rect(55,650,235,35),"НАСТРОЙКИ",menuButton))showConnection=!showConnection;
+            GUI.Label(new Rect(48,583,220,21),"ВНЕШНОСТЬ",rosterDetail);
+            if(GUI.Button(new Rect(44,608,34,36),"◀",lobbyButton))pending=()=>runner.PlayerLook=(byte)((runner.PlayerLook+PlayerLooks.Names.Length-1)%PlayerLooks.Names.Length);
+            GUI.Label(new Rect(82,610,148,42),PlayerLooks.Names[runner.PlayerLook],menuSmall);
+            if(GUI.Button(new Rect(234,608,34,36),"▶",lobbyButton))pending=()=>runner.PlayerLook=(byte)((runner.PlayerLook+1)%PlayerLooks.Names.Length);
+            string settings = runner.Active && runner.Session.IsHost && runner.Lobby != null && runner.Lobby.Current != 0 ? "ПРИГЛАСИТЬ ДРУЗЕЙ" : runner.Active ? "О ЛОББИ" : "STEAM / IP";
+            if(GUI.Button(new Rect(44,662,224,36),settings,lobbyButton))showConnection=true;
             DrawCompactRoster(virtualWidth);
         }
         GUI.skin.settings.cursorColor = oldCursor; GUI.skin.settings.selectionColor = oldSelection;
         if(runner.Notice.Length>0)
         {
-            var noticeRect=showConnection?new Rect(60,106,virtualWidth-120,54):new Rect(60,450,virtualWidth-355,55);
+            var noticeRect=showConnection?new Rect(60,110,virtualWidth-120,54):new Rect(48,432,virtualWidth-96,46);
             GUI.Label(noticeRect,runner.Notice,notice);
         }
         GUI.skin.button=oldButton;GUI.skin.label=oldLabel;GUI.skin.textField=oldField;GUI.enabled=oldEnabled;
@@ -530,74 +553,64 @@ sealed class CoopMenu(NetRunner runner)
 
     void DrawCompactRoster(float width)
     {
-        float buttons=width-255;
-        bool oldEnabled = GUI.enabled;
-        bool active=runner.Active;
+        float left=306, actionX=width-262, bodyWidth=width-616;
+        bool oldEnabled=GUI.enabled, active=runner.Active;
         var session=runner.Session;
         if(active && session.State==SessionState.Connected)
         {
-            int count=0;
-            foreach(var player in session.Players)if(player!=null)count++;
-            float rosterWidth=buttons-342;
-            string countText="ИГРОКИ "+count+" / "+Protocol.MaxPlayers;
-            float countWidth=rosterDetail.CalcSize(new GUIContent(countText)).x+2;
-            float nameWidth=rosterWidth-countWidth-12;
-            GUI.Label(new Rect(310,510,nameWidth,30),FitRosterName(runner.Flow.CampaignName,nameWidth),rosterName);
-            GUI.Label(new Rect(310+rosterWidth-countWidth,514,countWidth,22),countText,rosterDetail);
-            if(ShowCampaignDays())GUI.Label(new Rect(310,546,rosterWidth,22),CampaignDaysText(),rosterDetail);
+            int count=0;foreach(var player in session.Players)if(player!=null)count++;
+            string countText=count+" / "+Protocol.MaxPlayers;
+            GUI.Label(new Rect(left,504,bodyWidth-52,28),FitRosterName(runner.Flow.CampaignName,bodyWidth-52),rosterName);
+            GUI.Label(new Rect(left+bodyWidth-48,505,48,25),countText,rosterStatus);
+            if(ShowCampaignDays())GUI.Label(new Rect(left,535,bodyWidth,21),CampaignDaysText(),rosterDetail);
             int row=0;
             for(byte slot=0;slot<session.Players.Length;slot++)
             {
                 var player=session.Players[slot];if(player==null)continue;
-                var profile=runner.Profiles.Players[slot];
-                float y=576+row*44;
-                GUI.Label(new Rect(310,y,rosterWidth-91,27),FitRosterName(player.Name,rosterWidth-91),rosterName);
+                var profile=runner.Profiles.Players[slot];float y=566+row*41;
                 bool playerReady=profile!=null&&profile.Ready;
-                rosterStatus.normal.textColor=playerReady?new Color(.96f,.91f,.72f):new Color(.56f,.59f,.55f);
-                GUI.Label(new Rect(310+rosterWidth-87,y+1,87,25),playerReady?"ГОТОВ":"НЕ ГОТОВ",rosterStatus);
+                GUI.Label(new Rect(left,y,bodyWidth-89,25),FitRosterName(player.Name,bodyWidth-89),rosterName);
+                rosterStatus.normal.textColor=playerReady?new Color(.82f,.91f,.65f):new Color(.61f,.63f,.56f);
+                GUI.Label(new Rect(left+bodyWidth-86,y+1,86,24),playerReady?"ГОТОВ":"НЕ ГОТОВ",rosterStatus);
                 int look=profile!=null?profile.Look:0;
-                string role=slot==0?" • хозяин":slot==session.LocalSlot?" • вы":"";
-                GUI.Label(new Rect(310,y+25,rosterWidth,19),PlayerLooks.Names[Mathf.Clamp(look,0,PlayerLooks.Names.Length-1)]+role,rosterDetail);
-                row++;
+                string role=slot==0?(slot==session.LocalSlot?" • хозяин, вы":" • хозяин"):slot==session.LocalSlot?" • вы":"";
+                GUI.Label(new Rect(left,y+23,bodyWidth,18),PlayerLooks.Names[Mathf.Clamp(look,0,PlayerLooks.Names.Length-1)]+role,rosterDetail);row++;
             }
+            rosterStatus.normal.textColor=rosterDetail.normal.textColor;
             bool ready=runner.Profiles.LocalReady;
-            if(GUI.Button(new Rect(buttons,510,230,38),ready?"НЕ ГОТОВ":"ГОТОВ",lobbyButton))pending=()=>runner.Profiles.SetReady(!ready);
+            if(GUI.Button(new Rect(actionX,502,214,36),ready?"СНЯТЬ ГОТОВНОСТЬ":"Я ГОТОВ",lobbyButton))pending=()=>runner.Profiles.SetReady(!ready);
             bool hasSave=session.IsHost&&runner.Flow.HasHostSave;
             bool? hostMode=session.IsHost?(bool?)(freshSummer||!hasSave):runner.Flow.CampaignStartsFresh;
             bool newSummer=hostMode==true;
             GUI.enabled=oldEnabled&&session.IsHost&&hasSave;
-            if(GUI.Button(new Rect(buttons,552,230,44),(hostMode.HasValue?(newSummer?"● ":"○ "):"")+"НОВОЕ ЛЕТО 1995",newSummer?summerSelected:summerOption))
-            { bool selected=!freshSummer; pending=()=>ApplyCampaignStartMode(selected); }
+            if(GUI.Button(new Rect(actionX,545,214,34),(hostMode.HasValue?(newSummer?"● ":"○ "):"")+"НОВОЕ ЛЕТО 1995",newSummer?summerSelected:summerOption))
+            {bool selected=!freshSummer;pending=()=>ApplyCampaignStartMode(selected);}
             GUI.enabled=oldEnabled;
-            string summerDescription=!session.IsHost?(hostMode==true?"Хозяин начинает новое лето.":hostMode==false?"Хозяин продолжит сохранённый мир.":"Режим выбирает хозяин."):!hasSave?"Сохранения нет.\nЛето начнётся с нуля.":newSummer?"С нуля.\nТекущий мир заменится.":"Продолжить сохранённый мир.";
-            GUI.Label(new Rect(buttons,600,230,32),summerDescription,summerHint);
+            string description=!session.IsHost?(hostMode==true?"Хозяин начинает новое лето.":hostMode==false?"Продолжение сохранённого мира.":"Режим выбирает хозяин."):!hasSave?"Сохранения нет. Начнём с нуля.":newSummer?"С нуля. Текущий мир заменится.":"Продолжить сохранённый мир.";
+            GUI.Label(new Rect(actionX+4,584,206,35),description,summerHint);
             GUI.enabled=oldEnabled&&session.IsHost&&runner.Profiles.CanStart&&runner.Flow.CanStartCoop;
             string start=!runner.Flow.HostTransportIsReady?"ПОДГОТОВКА…":newSummer?"НАЧАТЬ ЛЕТО":"ПРОДОЛЖИТЬ";
-            if(GUI.Button(new Rect(buttons,636,230,42),session.IsHost?start:"ЖДЁМ ХОЗЯИНА",menuButton))pending=()=>Launch(newSummer);
+            if(GUI.Button(new Rect(actionX,624,214,42),session.IsHost?start:"ЖДЁМ ХОЗЯИНА",menuButton))pending=()=>Launch(newSummer);
             GUI.enabled=oldEnabled;
-            if(GUI.Button(new Rect(buttons,684,230,32),"ПОКИНУТЬ ЛОББИ",lobbyButton))pending=runner.Leave;
+            if(GUI.Button(new Rect(actionX,675,214,28),"ПОКИНУТЬ ЛОББИ",lobbyButton))pending=runner.Leave;
         }
         else
         {
-            if(active)GUI.Label(new Rect(310,532,width-650,90),"Подключение…",menuText);
+            if(active)GUI.Label(new Rect(left,528,bodyWidth,80),"Подключение к хозяину…",menuText);
             else
             {
-                LoadCampaignDraft();
-                float fieldWidth=buttons-342;
-                GUI.Label(new Rect(310,519,fieldWidth,26),"НАЗВАНИЕ КАМПАНИИ",menuSmall);
+                LoadCampaignDraft();GUI.Label(new Rect(left,504,bodyWidth,24),"НАЗВАНИЕ КАМПАНИИ",rosterDetail);
                 GUI.SetNextControlName("CoopCampaignName");
-                campaignDraft=GUI.TextField(new Rect(310,551,fieldWidth,42),campaignDraft,CampaignNameMessages.MaxNameChars,campaignField);
-                if(ShowCampaignDays())GUI.Label(new Rect(310,604,fieldWidth,22),CampaignDaysText(),rosterDetail);
+                campaignDraft=GUI.TextField(new Rect(left,527,bodyWidth,37),campaignDraft,CampaignNameMessages.MaxNameChars,campaignField);
+                FieldLine(new Rect(left,565,bodyWidth,1), "CoopCampaignName");
+                if(ShowCampaignDays())GUI.Label(new Rect(left,582,bodyWidth,22),CampaignDaysText(),rosterDetail);
+                GUI.Label(new Rect(left,626,bodyWidth,46),"До трёх игроков. Приглашай друзей через Steam или подключайся по IP.",connectionHint);
             }
             GUI.enabled=oldEnabled&&!active&&(runner.Lobby==null||!runner.Lobby.Pending);
-            if(GUI.Button(new Rect(buttons,520,230,54),"СОЗДАТЬ ЛОББИ",menuButton))pending=()=>
-            {
-                if(connectionMode==0&&runner.Lobby!=null)HostSteam();
-                else Host();
-            };
+            if(GUI.Button(new Rect(actionX,516,214,44),"СОЗДАТЬ ЛОББИ",menuButton))pending=()=>{if(connectionMode==0&&runner.Lobby!=null)HostSteam();else Host();};
             GUI.enabled=oldEnabled&&!active;
-            if(GUI.Button(new Rect(buttons,578,230,48),"ПОДКЛЮЧИТЬСЯ",menuButton))showConnection=true;
-            if(GUI.Button(new Rect(buttons,636,230,44),"НАЗАД",menuButton))pending=()=>{ ReleaseOriginal(); CaptureOriginal(); hubOpen=false; };
+            if(GUI.Button(new Rect(actionX,575,214,42),"ПОДКЛЮЧИТЬСЯ",menuButton))showConnection=true;
+            if(GUI.Button(new Rect(actionX,654,214,38),"НАЗАД",lobbyButton))pending=()=>{ReleaseOriginal();CaptureOriginal();hubOpen=false;};
             GUI.enabled=oldEnabled;
         }
     }
@@ -611,15 +624,13 @@ sealed class CoopMenu(NetRunner runner)
 
     void DrawConnectionDrawer(float width)
     {
-        const float inset=24, gap=16;
-        float drawerWidth=Mathf.Min(880,width-96);
-        var area=new Rect((width-drawerWidth)*.5f,240,drawerWidth,444);
-        var panelColour=GUI.color;
-        GUI.color=new Color(panelColour.r,panelColour.g,panelColour.b,panelColour.a*.88f);
-        GUI.DrawTexture(area,menuBrown);
-        GUI.color=panelColour;
+        const float inset=28, gap=20;
+        float drawerWidth=Mathf.Min(800,width-96);
+        var area=new Rect((width-drawerWidth)*.5f,188,drawerWidth,508);
+        Surface(area, new Color(.035f,.04f,.03f,.94f));
+        Surface(new Rect(area.x,area.y,area.width,1),new Color(1f,.88f,.16f,.45f));
         float innerWidth=drawerWidth-inset*2;
-        GUI.Label(new Rect(area.x+inset,area.y+8,innerWidth-144,42),"НАСТРОЙКИ ЛОББИ",menuTitle);
+        GUI.Label(new Rect(area.x+inset,area.y+12,innerWidth-144,42),runner.Active?runner.Session.IsHost?"ПРИГЛАШЕНИЯ":"ЛОББИ":"ИГРА ПО СЕТИ",menuTitle);
         if(GUI.Button(new Rect(area.xMax-inset-128,area.y+10,128,40),"ЗАКРЫТЬ",lobbyButton))showConnection=false;
         float bodyY=area.y+64;
         if(!runner.Active)
@@ -629,7 +640,7 @@ sealed class CoopMenu(NetRunner runner)
             {connectionMode=0;hubScroll=Vector2.zero;}
             if(GUI.Button(new Rect(area.x+inset+tabWidth+gap,bodyY,tabWidth,42),"IP / LAN",connectionMode==1?summerSelected:summerOption))
             {connectionMode=1;hubScroll=Vector2.zero;}
-            bodyY+=58;
+            bodyY+=56;
         }
         GUILayout.BeginArea(new Rect(area.x+inset,bodyY,innerWidth,area.yMax-bodyY-16));
         hubScroll=GUILayout.BeginScrollView(hubScroll,GUIStyle.none);
