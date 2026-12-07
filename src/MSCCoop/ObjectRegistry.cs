@@ -430,7 +430,7 @@ sealed class ObjectRegistry
 
     internal static bool IsDedicatedWeatherBodyPath(string path) => path == "MAP/CloudSystem/Clouds";
 
-    // Native house doors animate the parent Pivot. Their kinematic collider bodies
+    // These exact native building doors animate their parent Pivot. Their collider bodies
     // must follow that animation instead of generic world-pose snapshots.
     static readonly string[] NativeAnimatedHouseDoorBodies = {
         "YARD/Building/BATHROOM/DoorBathroom/Pivot/house_door1",
@@ -442,6 +442,16 @@ sealed class ObjectRegistry
         "YARD/Building/MIDDLEROOM/DoorMiddleroom/Pivot/house_door1",
         "YARD/Building/MIDDLEROOM/DoorRear/Pivot/house_door1",
         "YARD/Building/SAUNA/DoorSauna/Pivot/sauna_door1",
+        "STORE/LOD/DoorStore/Pivot/mesh",
+        "STORE/LOD/DoorBar/Pivot/mesh",
+        "CABIN/Shed/Doors/DoorLeft/Mesh",
+        "CABIN/Shed/Doors/DoorRight/Mesh",
+        "DANCEHALL/Doors/DoorLeft/dancehut_doorleft",
+        "DANCEHALL/Doors/DoorRight/dancehut_doorright",
+        "PERAJARVI/TerraceHouse/Apartments/LOD2/DoorsApartment1/DoorFront/Pivot/house_door1",
+        "PERAJARVI/TerraceHouse/Apartments/LOD2/DoorsApartment1/DoorRear/Pivot/house_door1",
+        "PERAJARVI/TerraceHouse/Apartments/LOD2/LOD/DoorWhite/Pivot/house_door1",
+        "PERAJARVI/TerraceHouse/Apartments/LOD2/LOD/DoorWhite[1]/Pivot/house_door1",
     };
     internal static bool IsNativeAnimatedHouseDoorBodyPath(string path) =>
         System.Array.IndexOf(NativeAnimatedHouseDoorBodies, path) >= 0;

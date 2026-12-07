@@ -478,13 +478,25 @@ sealed class NpcSync
             }
             if (n.Animation == null || !n.Root.gameObject.activeInHierarchy) continue;
             n.Animation.enabled = n.AnimationEnabled;
-            if (n.Clip == 0) { if (n.Animation.isPlaying) n.Animation.Stop(); continue; }
+            if (n.Clip == 0) { if (n.Animation.isPlaying) n.Animation.Stop(); FollowPresentationPose(n, delta); continue; }
             var clip = n.Clips[n.Clip];
             if (!n.Animation.IsPlaying(clip.name)) n.Animation.Play(clip.name);
             clip.speed = n.ClipSpeed;
             float distance = Mathf.Abs(clip.normalizedTime % 1 - n.ClipTime);
             if (distance > .15f && distance < .85f) clip.normalizedTime = n.ClipTime;
+            FollowPresentationPose(n, delta);
         }
+    }
+
+    static void FollowPresentationPose(Node n, float delta)
+    {
+        // Teimo moves between the store and pub by animating this separate pivot.
+        // Its final host pose still matters after the one-shot clip has stopped.
+        if (n.IsActor || n.DynamicBody || n.Body != null || n.Animation == null ||
+            n.Animation.transform != n.Root || n.Path != "STORE/TeimoInShop/Pivot") return;
+        float t = (n.Root.position - n.Position).sqrMagnitude > 9 ? 1 : Mathf.Min(1, delta * 16);
+        n.Root.position = Vector3.Lerp(n.Root.position, n.Position, t);
+        n.Root.rotation = Quaternion.Slerp(n.Root.rotation, n.Rotation, t);
     }
 
     public void Dump(TextWriter w)

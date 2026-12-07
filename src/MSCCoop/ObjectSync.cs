@@ -1782,7 +1782,8 @@ sealed partial class ObjectSync
         if (!IsPhysicsWriterReady(obj))
         {
             BeginProxy(obj);
-            if (!obj.IsVehicle)
+            // A delayed local grant must preserve the layer chosen by the native hand.
+            if (!obj.IsVehicle && (heldElsewhere || pickedObject == null || pickedObject.Value != obj.Go))
                 obj.Go.layer = heldElsewhere ? HeldElsewhereLayer : obj.Layer;
             if (heldElsewhere && pickedObject != null && pickedObject.Value == obj.Go)
                 pickUp.SendEvent("PROCEED Drop");

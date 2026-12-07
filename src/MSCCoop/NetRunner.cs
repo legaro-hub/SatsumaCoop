@@ -143,6 +143,7 @@ sealed class NetRunner : MonoBehaviour
     public LobbyProfiles Profiles => profiles;
     double simLatency, simJitter, simLoss;
     string statusText = "";
+    readonly NativeGarbageNameGuard garbageNames = new();
     readonly Stopwatch profile = new();
     int profiledFrames;
     double profiledMs;
@@ -441,6 +442,7 @@ sealed class NetRunner : MonoBehaviour
 
     public void Leave()
     {
+        garbageNames.Clear();
         CancelStartupOperation();
         queuedReopenHost = null;
         session?.Leave();
@@ -502,6 +504,7 @@ sealed class NetRunner : MonoBehaviour
     }
     void WriteRuntimeDiagnostics(TextWriter writer)
     {
+        writer.WriteLine("# garbage-prefix bound=" + garbageNames.Bound + " pending=" + garbageNames.PendingCount + " rejected=" + garbageNames.Rejected + " shortNames=" + garbageNames.ShortNames);
         writer.WriteLine("# mod-runtime averageModMsPerFrame="+profiledMs.ToString("R",System.Globalization.CultureInfo.InvariantCulture)+
             " lastFrameMs="+(Time.unscaledDeltaTime*1000f).ToString("R",System.Globalization.CultureInfo.InvariantCulture)+
             " timeScale="+Time.timeScale.ToString("R",System.Globalization.CultureInfo.InvariantCulture));
@@ -617,6 +620,7 @@ sealed class NetRunner : MonoBehaviour
 
     void OnEnded(EndReason reason)
     {
+        garbageNames.Clear();
         DetachSessionTransport();
         heldItems?.Detach();
         recovery.Detach();
@@ -757,6 +761,7 @@ sealed class NetRunner : MonoBehaviour
         profile.Start();
         steam?.Update(Now);
         session?.Update(Now);
+        garbageNames.Update();
         flow.Update();
         ResumeReopenedLobby();
         ResumeStartupOperation();
@@ -821,6 +826,7 @@ sealed class NetRunner : MonoBehaviour
         additionalVehicles.EnsureSecondMoped();
         helmets.PrepareBeforeRegistry();
         objects.OnGameReady();
+        if (session != null) garbageNames.OnGameReady(); else garbageNames.Clear();
         fsms.OnGameReady();
         world.OnGameReady();
         money.OnGameReady();
@@ -909,6 +915,7 @@ sealed class NetRunner : MonoBehaviour
 
     void OnLevelWasLoaded(int level)
     {
+        garbageNames.Clear();
         if (Application.loadedLevelName != "MainMenu") CancelStartupOperation();
         heldItems?.OnLevelLoaded();
         if (session != null)
@@ -1037,6 +1044,7 @@ sealed class NetRunner : MonoBehaviour
     // MSCLoader destroys every object, DontDestroyOnLoad ones included, when the game returns to the main menu.
     void OnDestroy()
     {
+        garbageNames.Clear();
         menu?.Dispose();
         helmets?.Detach();
         resync?.Detach();

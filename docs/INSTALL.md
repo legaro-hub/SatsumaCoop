@@ -4,10 +4,10 @@
 
 - My Summer Car одной версии у всех участников.
 - Windows и [MSCLoader](https://github.com/piotrulos/MSCModLoader) 1.4.2.
-- Одинаковая **SatsumaCoop-0.3.21.dll** у всех.
+- Одинаковая **SatsumaCoop-0.3.23.dll** у всех.
 - Запущенный Steam для Steam-лобби либо доступный IPv4 хоста для IP / LAN.
 
-[Скачать ZIP с DLL и инструкцией](https://github.com/legaro-hub/SatsumaCoop/releases/download/v0.3.21/SatsumaCoop-0.3.21.zip). Игровые библиотеки и MSCLoader устанавливаются отдельно. Архив **Source code** на странице релиза для игры не нужен.
+[Скачать ZIP с DLL и инструкцией](https://github.com/legaro-hub/SatsumaCoop/releases/download/v0.3.23/SatsumaCoop-0.3.23.zip). Игровые библиотеки и MSCLoader устанавливаются отдельно. Архив **Source code** на странице релиза для игры не нужен.
 
 ## Установка
 
@@ -15,9 +15,9 @@
 2. Установите MSCLoader по инструкции на его странице.
 3. Откройте папку игры через Steam: **Свойства → Установленные файлы → Обзор**.
 4. Уберите предыдущие `SatsumaCoop*.dll`, `MSCCoop.dll`, `MSCCoop.Net.dll` и `SatsumaCoop.Net.dll` из **Mods** и **Mods/References**. Библиотеки самого загрузчика оставьте.
-5. Положите [SatsumaCoop-0.3.21.dll](https://github.com/legaro-hub/SatsumaCoop/releases/download/v0.3.21/SatsumaCoop-0.3.21.dll) непосредственно в **Mods**.
+5. Положите [SatsumaCoop-0.3.23.dll](https://github.com/legaro-hub/SatsumaCoop/releases/download/v0.3.23/SatsumaCoop-0.3.23.dll) непосредственно в **Mods**.
 
-Итог: `My Summer Car/Mods/SatsumaCoop-0.3.21.dll`. Нужна только одна версия co-op.
+Итог: `My Summer Car/Mods/SatsumaCoop-0.3.23.dll`. Нужна только одна версия co-op.
 
 ## Steam
 
