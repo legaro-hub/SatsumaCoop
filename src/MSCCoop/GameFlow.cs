@@ -35,7 +35,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     public string ReopenStatus => reopen.Active ? "Сохраняем текущий мир. После подтверждения мод заново создаст лобби в главном меню; дождитесь напарников." :
         reopen.State == ReopenCheckpoint.Phase.Committed ? "Мир сохранён. Мод заново создаёт лобби в главном меню; номер Steam-лобби может измениться." :
         reopen.State == ReopenCheckpoint.Phase.Failed ? reopen.Error :
-        NativeSaveError ?? "Для повторного входа хозяину надо сохранить мир и открыть вход заново. Это общая перезагрузка, а не вход в работающий мир.";
+        NativeSaveError ?? "Для повторного входа хосту надо сохранить мир и открыть вход заново. Это общая перезагрузка, а не вход в работающий мир.";
     public bool CanReopen => session != null && session.IsHost && session.State == SessionState.Connected &&
         InGame && !Application.isLoadingLevel && !nativeSavePending && !reopen.Active && !HostReopenPending && FindReopenGate() != null;
 
@@ -52,7 +52,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     {
         if (!CanReopen)
         {
-            NativeSaveError = "Повторный вход пока закрыт. Хозяину надо вернуться к штатному месту сохранения и сохранить мир.";
+            NativeSaveError = "Повторный вход пока закрыт. Хосту надо вернуться к штатному месту сохранения и сохранить мир.";
             return false;
         }
         var gate = FindReopenGate();
@@ -140,6 +140,11 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         public override void OnUpdate() => owner.PollSave(gate);
     }
     public string WorldKey { get; private set; }
+    const string MopedTransferFile = "satcoop-mopeds.txt";
+    byte[] transferredMopedData;
+    object worldTransferBinding;
+    public Func<string, byte[]> ReadMopedTransfer { get; set; }
+    public byte[] TransferredMopedData => transferredMopedData == null ? null : (byte[])transferredMopedData.Clone();
     public event Action<string> WorldStarting;
     public event Action BeforeHostSave;
     public event Action<string> HostSaveCompleted;
@@ -163,19 +168,20 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
     {
         if (ReopenCheckpoint.JoinMenuReady(InMenu, Application.isLoadingLevel, startingFromHost, returnToMenu))
             return true;
-        ModConsole.Error("Кооператив: дождитесь главного меню после выхода. Если мир уже запущен, хозяину надо сохранить его и открыть вход заново.");
+        ModConsole.Error("Кооператив: дождитесь главного меню после выхода. Если мир уже запущен, хосту надо сохранить его и открыть вход заново.");
         return false;
     }
 
     public void Attach(Session newSession, SessionConfig newConfig)
     {
+        worldTransferBinding = new object(); transferredMopedData = null;
         if (session != null) session.MessageReceived -= OnMessage;
         session = newSession;
         campaignDaysReady = false;
         campaign.Attach(newSession,SaveRoot);
         config = newConfig;
         config.AcceptingJoins = !InGame;
-        receiver.Reset(); pendingClientContinue = false;
+        receiver.Reset(); pendingClientContinue = false; transferredMopedData = null;
         saveReady = false; saveSent = false;
         startingFromHost = false;
         session.MessageReceived += OnMessage;
@@ -183,6 +189,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
 
     public void Detach()
     {
+        worldTransferBinding = new object(); transferredMopedData = null;
         RestoreSaveHooks();
         CancelMenuStarts();
         introSkip.Restore(); beginFsm = null; pendingClientContinue = false;
@@ -227,7 +234,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
 
         if (InGame && session != null && !session.IsHost && !startingFromHost)
         {
-            ModConsole.Error("Кооператив: мир загружен без хозяина. Выходим из сессии.");
+            ModConsole.Error("Кооператив: мир загружен без хоста. Выходим из сессии.");
             session.Leave();
         }
         startingFromHost = false;
@@ -278,7 +285,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         if(InGame&&campaignDaysReady&&session!=null&&session.IsHost){campaignDays.Check();campaign.ObserveDays(WorldKey,campaignDays.Value);}
         campaign.Update(SaveRoot);
         if (reopen.Expired(Time.realtimeSinceStartup))
-            FailReopen("Сохранение не подтвердилось вовремя. Повторный вход не открыт; проверьте штатное сохранение хозяина.");
+            FailReopen("Сохранение не подтвердилось вовремя. Повторный вход не открыт; проверьте штатное сохранение хоста.");
         if (InGame && session != null && session.IsHost) HookSaving();
         if (InMenu)
         {
@@ -576,8 +583,17 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         }
         saveSent = true;
         reopen.Reset();
-        WorldStarting?.Invoke(WorldKey);
-        var files = ReadSave(SaveRoot);
+        var entered = session; var transferBinding = worldTransferBinding; string transferWorld = WorldKey;
+        List<SaveFile> files;
+        try
+        {
+            WorldStarting?.Invoke(transferWorld);
+            if (!ReferenceEquals(session, entered) || !ReferenceEquals(worldTransferBinding, transferBinding) || entered.State != SessionState.Connected || !entered.IsHost || WorldKey != transferWorld) return;
+            files = ReadSave(SaveRoot);
+            AppendMopedTransfer(files, transferWorld, ReadMopedTransfer == null ? null : ReadMopedTransfer(transferWorld));
+            if (!ReferenceEquals(session, entered) || !ReferenceEquals(worldTransferBinding, transferBinding) || entered.State != SessionState.Connected || !entered.IsHost || WorldKey != transferWorld) return;
+        }
+        catch (Exception e) { if (ReferenceEquals(session, entered) && ReferenceEquals(worldTransferBinding, transferBinding) && entered.State == SessionState.Connected && entered.IsHost) Fail("Не удалось подготовить положения дополнительных мопедов: " + e.Message); return; }
         var connections = session.Connections;
         for (var i = 0; i < connections.Count; i++)
         {
@@ -602,6 +618,7 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         switch (type)
         {
             case MessageType.SaveBegin when !session.IsHost:
+                worldTransferBinding = new object(); transferredMopedData = null;
                 receiver.Reset();
                 from.Loading = true;
                 saveReady = false;
@@ -613,18 +630,27 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
             case MessageType.SaveComplete when !session.IsHost:
                 if (receiver.Complete(reader, out var files))
                 {
-                    try { WriteClientSave(files); saveReady = true; }
-                    catch (Exception e) { Fail("Не удалось проверить идентификатор полученного мира. " + e.Message); }
+                    var receivingSession = session; var receivingBinding = worldTransferBinding;
+                    try
+                    {
+                        WriteClientSave(files);
+                        if (ReferenceEquals(session, receivingSession) && ReferenceEquals(worldTransferBinding, receivingBinding) && receivingSession.State == SessionState.Connected && !receivingSession.IsHost) saveReady = true;
+                    }
+                    catch (Exception e)
+                    {
+                        if (ReferenceEquals(session, receivingSession) && ReferenceEquals(worldTransferBinding, receivingBinding) && receivingSession.State == SessionState.Connected && !receivingSession.IsHost)
+                            Fail("Не удалось проверить идентификатор полученного мира. " + e.Message);
+                    }
                 }
                 else
                 {
-                    Fail("Не удалось получить целое сохранение хозяина.");
+                    Fail("Не удалось получить целое сохранение хоста.");
                 }
                 break;
             case MessageType.StartGame when !session.IsHost:
                 if (!saveReady || !InMenu)
                 {
-                    Fail("Хозяин запустил игру до завершения передачи сохранения.");
+                    Fail("Хост запустил игру до завершения передачи сохранения.");
                     break;
                 }
                 ES2GlobalSettings.defaultPCDataPath = clientSaveDir;
@@ -768,24 +794,57 @@ sealed class GameFlow(string clientSaveDir, string backupDir, string hostSaveRoo
         foreach (var path in Directory.GetFiles(dir, "*.txt"))
         {
             var name = Path.GetFileName(path);
-            if (name != OwnOptionsFile && SaveTransfer.IsSafeName(name))
+            if (name != OwnOptionsFile && !IsMopedTransfer(name) && SaveTransfer.IsSafeName(name))
                 files.Add(new SaveFile(name, File.ReadAllBytes(path)));
         }
         return files;
     }
 
+    static bool IsMopedTransfer(string name) => string.Equals(name, MopedTransferFile, StringComparison.OrdinalIgnoreCase);
+    internal static void AppendMopedTransfer(List<SaveFile> files, string world, byte[] data)
+    {
+        if (files == null) throw new IOException("Нет передаваемого сохранения.");
+        foreach (var file in files) if (file != null && IsMopedTransfer(file.Name)) throw new IOException("Повтор данных дополнительных мопедов.");
+        if (data == null) return;
+        if (data.Length != 160) throw new IOException("Неверный размер данных дополнительных мопедов.");
+        var owned = (byte[])data.Clone();
+        AdditionalMopedCampaignStore.Decode(owned, world);
+        files.Add(new SaveFile(MopedTransferFile, owned));
+    }
+    internal static byte[] ReceivedMopedTransfer(List<SaveFile> files, string world)
+    {
+        if (files == null) throw new IOException("Нет полученного сохранения.");
+        byte[] result = null;
+        foreach (var file in files)
+        {
+            if (file == null || !IsMopedTransfer(file.Name)) continue;
+            if (file.Name != MopedTransferFile || result != null || file.Data == null) throw new IOException("Повтор или неверное имя данных дополнительных мопедов.");
+            if (file.Data.Length != 160) throw new IOException("Неверный размер данных дополнительных мопедов.");
+            var owned = (byte[])file.Data.Clone();
+            AdditionalMopedCampaignStore.Decode(owned, world);
+            result = owned;
+        }
+        return result;
+    }
     void WriteClientSave(List<SaveFile> files)
     {
+        var receivingSession = session; var receivingBinding = worldTransferBinding;
+        if (receivingSession == null || receivingSession.IsHost || receivingSession.State != SessionState.Connected || receivingBinding == null) throw new IOException("Получение мира уже завершено.");
+        transferredMopedData = null;
         Directory.CreateDirectory(clientSaveDir);
         foreach (var old in Directory.GetFiles(clientSaveDir, "*.txt"))
             File.Delete(old);
         foreach (var file in files)
-            File.WriteAllBytes(Path.Combine(clientSaveDir, file.Name), file.Data);
+            if (!IsMopedTransfer(file.Name)) File.WriteAllBytes(Path.Combine(clientSaveDir, file.Name), file.Data);
         var receivedWorld = WorldIdentity.ReadExisting(clientSaveDir);
-        if (!WorldIdentity.Valid(receivedWorld)) throw new IOException("В полученном сохранении нет идентификатора мира хозяина.");
+        if (!WorldIdentity.Valid(receivedWorld)) throw new IOException("В полученном сохранении нет идентификатора мира хоста.");
+        var mopedData = ReceivedMopedTransfer(files, receivedWorld);
         WorldKey = receivedWorld;
+        transferredMopedData = mopedData;
         campaign.UseTransferred(clientSaveDir,receivedWorld);
+        if (!ReferenceEquals(session, receivingSession) || !ReferenceEquals(worldTransferBinding, receivingBinding) || receivingSession.State != SessionState.Connected || receivingSession.IsHost) throw new IOException("Получение мира было отменено.");
         WorldStarting?.Invoke(WorldKey);
+        if (!ReferenceEquals(session, receivingSession) || !ReferenceEquals(worldTransferBinding, receivingBinding) || receivingSession.State != SessionState.Connected || receivingSession.IsHost) throw new IOException("Получение мира было отменено.");
 
         var ownOptions = Path.Combine(SaveRoot, OwnOptionsFile);
         if (File.Exists(ownOptions))

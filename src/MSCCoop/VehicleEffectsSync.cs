@@ -12,7 +12,7 @@ namespace MSCCoop;
 
 // Replicates presentation from the physics writer. It never advances fuel, wear,
 // ignition, temperature or fire damage on behalf of another player.
-sealed class VehicleEffectsSync(ObjectRegistry registry, ObjectSync objects)
+sealed partial class VehicleEffectsSync(ObjectRegistry registry, ObjectSync objects)
 {
     const int MaxVehicles = 16, MaxEntries = 48, MaxChannels = 128;
     const byte Audio = 0, Legacy = 1, Particle = 2, Wiper = 3, Lamp = 4, Xmas = 5;
@@ -261,6 +261,22 @@ sealed class VehicleEffectsSync(ObjectRegistry registry, ObjectSync objects)
         copy.spatialBlend = 1; copy.minDistance = source.minDistance; copy.maxDistance = source.maxDistance; copy.rolloffMode = source.rolloffMode;
         copy.dopplerLevel = source.dopplerLevel; copy.volume = 0; go.SetActive(false);
     }
+    // ParticleSystem may share a GO with an incidental MeshRenderer. The first
+    // Renderer is not its rendering component. Ambiguous/missing typed targets
+    // stay null and bootstrap readback rejects them; never borrow another GO.
+    static Renderer SystemParticleRenderer0318(Component component)
+    {
+        if(component==null||component.GetType()!=typeof(ParticleSystem))return null;
+        var all=component.GetComponents<Renderer>();if(all==null||all.Length<1||all.Length>16)return null;
+        Renderer selected=null;
+        foreach(var renderer in all)
+        {
+            if(renderer==null||!ReferenceEquals(renderer.gameObject,component.gameObject))return null;
+            if(renderer.GetType()!=typeof(ParticleSystemRenderer))continue;
+            if(!ReferenceEquals(selected,null))return null;selected=renderer;
+        }
+        return selected;
+    }
     void AddParticle(Profile p, ParticleEmitter emitter, ParticleSystem particle)
     {
         var component = (Component)emitter ?? particle;
@@ -270,7 +286,7 @@ sealed class VehicleEffectsSync(ObjectRegistry registry, ObjectSync objects)
             if (at.name == "PLAYER" || at.name.StartsWith("MSCCoop", StringComparison.Ordinal)) return;
         var label = (emitter == null ? "particle/" : "emitter/") + Relative(p.Vehicle.Go.transform, component.transform);
         uint id = Fnv.Hash32("vehiclefx:" + p.Vehicle.Key + "/" + label); if (p.ById.ContainsKey(id)) return;
-        var renderer = component.GetComponent<Renderer>();
+        var renderer = particle==null?component.GetComponent<Renderer>():SystemParticleRenderer0318(component);
         var entry = new Entry { Kind = emitter == null ? Particle : Legacy, Label = label, Emitter = emitter, Particle = particle,
             Renderer = renderer, WasVisible = renderer != null && renderer.enabled, Source = component.transform };
         if (!Add(p, entry)) return;
@@ -282,7 +298,7 @@ sealed class VehicleEffectsSync(ObjectRegistry registry, ObjectSync objects)
                 UnityEngine.Object.DestroyImmediate(part);
         copy.transform.parent = p.Root.transform; entry.Copy = copy;
         entry.EmitterCopy = copy.GetComponent<ParticleEmitter>(); entry.ParticleCopy = copy.GetComponent<ParticleSystem>();
-        var copyRenderer = copy.GetComponent<Renderer>(); if (copyRenderer != null) copyRenderer.enabled = true;
+        var copyRenderer = particle==null?copy.GetComponent<Renderer>():SystemParticleRenderer0318(entry.ParticleCopy); if (copyRenderer != null) copyRenderer.enabled = true;
     }
     static bool FxPath(string path)
     {

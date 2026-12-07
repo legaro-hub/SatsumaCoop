@@ -1697,9 +1697,9 @@ sealed partial class ObjectSync
                     break;
                 }
                 if (count != registry.Objects.Count || hash != registry.Hash)
-                    ModConsole.Warning("Кооператив: у игрока " + from.Slot + " предметов " + count + ", у хозяина " + registry.Objects.Count + ". Часть предметов не будет синхронизироваться. Проверьте версии и набор модов.");
+                    ModConsole.Warning("Кооператив: у игрока " + from.Slot + " предметов " + count + ", у хоста " + registry.Objects.Count + ". Часть предметов не будет синхронизироваться. Проверьте версии и набор модов.");
                 if (fsmCount != registry.Fsms.Count || fsmHash != registry.FsmHash)
-                    ModConsole.Warning("Кооператив: у игрока " + from.Slot + " механизмов " + fsmCount + ", у хозяина " + registry.Fsms.Count + ". Часть деталей не будет синхронизироваться.");
+                    ModConsole.Warning("Кооператив: у игрока " + from.Slot + " механизмов " + fsmCount + ", у хоста " + registry.Fsms.Count + ". Часть деталей не будет синхронизироваться.");
                 SendSnapshot(from);
                 break;
             case MessageType.ObjectSnapshot when !session.IsHost && from == session.HostConnection:

@@ -74,7 +74,7 @@ sealed class CampaignIdentity
     }
     public string CommitHost(string root,string world,Action backup)
     {
-        if(session==null||!session.IsHost)throw new IOException("Только хозяин может записать название кампании.");
+        if(session==null||!session.IsHost)throw new IOException("Только хост может записать название кампании.");
         string name=draftSet?draft:ReadExisting(root,store)??Fallback;
         if(freshPrepared&&WorldIdentity.Valid(freshPreviousWorld)&&freshPreviousWorld==world)throw new IOException("Новая кампания ещё не записала новый штатный мир.");
         bool provedFresh=freshPrepared;
@@ -135,7 +135,7 @@ sealed class CampaignIdentity
     }
     public void UseTransferred(string root,string world)
     {
-        if(session==null||session.IsHost||!WorldIdentity.Valid(world)||readWorld(root)!=world)throw new IOException("Неверный мир для названия кампании хозяина.");
+        if(session==null||session.IsHost||!WorldIdentity.Valid(world)||readWorld(root)!=world)throw new IOException("Неверный мир для названия кампании хоста.");
         expectedRemoteWorld=world;expectedRemoteName=remoteName=ReadExisting(root,store)??Fallback;remoteDays=ReadDays(root,store);
     }
     bool Active=>session!=null&&session.State==SessionState.Connected;

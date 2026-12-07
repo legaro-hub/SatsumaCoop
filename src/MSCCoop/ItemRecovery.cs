@@ -29,7 +29,7 @@ sealed class ItemRecovery(ObjectSync objects)
         uint seq = ++sequence;
         if (session.IsHost) return Recover(null,session.LocalSlot,seq,id);
         var w = session.BeginMessage(Intent); w.WriteUInt(seq); w.WriteUInt(id); session.Send(session.HostConnection,Channel.Control);
-        Notice = "Хозяин проверяет и возвращает выбранный предмет…"; return true;
+        Notice = "Хост проверяет и возвращает выбранный предмет…"; return true;
     }
     bool Recover(Connection from, byte actor, uint seq, uint id)
     {

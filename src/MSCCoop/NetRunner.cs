@@ -106,6 +106,7 @@ sealed class NetRunner : MonoBehaviour
     readonly LocalHygieneFix hygiene = new();
     readonly LocalAlcoholFix alcohol = new();
     AdditionalVehicleSetup additionalVehicles;
+    AdditionalMopedPersistence additionalMopeds;
     PassengerSeat passenger;
     DriverSeatHints driverHints;
     FsmSync fsms;
@@ -169,7 +170,8 @@ sealed class NetRunner : MonoBehaviour
         modVersion = version;
         dumpDir = Path.Combine(dataDir, "dumps");
         var clientSaveDir = Path.Combine(dataDir, "client-save");
-        additionalVehicles = new AdditionalVehicleSetup(objects.Registry);
+        additionalMopeds = new AdditionalMopedPersistence(new AdditionalMopedCampaignStore(Path.Combine(dataDir, "mopeds")));
+        additionalVehicles = new AdditionalVehicleSetup(objects.Registry, additionalMopeds);
         passenger = new PassengerSeat(objects.Registry);
         driverHints = new DriverSeatHints(objects.Registry) { IsLocallyDead = () => death.LocalDead };
         passenger.DriverHoverBlocked = () => driverHints.Hovered;
@@ -251,9 +253,27 @@ sealed class NetRunner : MonoBehaviour
         };
         string testSaveRoot = null;
         flow = new GameFlow(clientSaveDir, Path.Combine(dataDir, "save-backups"), testSaveRoot);
+        flow.WorldStarting += world =>
+        {
+            additionalMopeds.LoadWorld(world, session, session != null && session.IsHost,
+                session != null && session.IsHost ? null : flow.TransferredMopedData);
+            if (!additionalMopeds.CanCreate) ModConsole.Warning("Кооператив: " + additionalMopeds.Status);
+        };
+        flow.ReadMopedTransfer = world => additionalMopeds.ExportTransfer(world, session, session != null && session.IsHost);
+        flow.BeforeHostSave += () =>
+        {
+            if (session != null && session.IsHost && !additionalVehicles.CaptureSave(flow.WorldKey, session, true))
+                ModConsole.Warning("Кооператив: " + additionalVehicles.PersistenceStatus);
+        };
+        flow.HostSaveCompleted += world =>
+        {
+            if (additionalMopeds.HasStagedSave && !additionalMopeds.SaveCompleted(world, session, session != null && session.IsHost))
+                ModConsole.Warning("Кооператив: " + additionalMopeds.Status);
+        };
         flow.BeforeHostSave += () => { cards?.PrepareForSave(); damage?.CancelSavePreparation(); };
         flow.NativeSaveReady = () => payments.PrepareNativeSave() && septic.PrepareNativeSave() && thermal.PrepareNativeSave() && shared.PrepareNativeSave() && odometers.PrepareNativeSave() && fsms.PrepareNativeAssemblySave() && (cards == null || cards.ReadyToSave()) && objects.PrepareNativeVehicleSave() && (spawns == null || spawns.PrepareNativePurchaseSave()) && (items == null || items.PrepareNativeSave()) && (damage == null || damage.PrepareNativeSave()) && (helmets == null || helmets.PrepareNativeSave());
         flow.SaveFailed = ShowNotice;
+        flow.SaveFailed += _ => additionalMopeds.CancelSavePreparation();
         positions = new PlayerPositionSync(players, flow, dataDir) { ExitTransport = ExitTransport, IsLocallyDead = () => death.LocalDead };
         money = new MoneySync(flow, positions, Path.Combine(dataDir, "wallets"));
         payments = new SharedPaymentSync(objects.Registry,money)
@@ -413,7 +433,7 @@ sealed class NetRunner : MonoBehaviour
         try
         {
             lan = LanTransport.Connect(address, port);
-            ConnectionInfo = "Адрес хозяина: " + address + ":" + port;
+            ConnectionInfo = "Адрес хоста: " + address + ":" + port;
             StartSession(lan, host: false, LanTransport.HostId);
         }
         catch (Exception e) { lan?.Dispose(); Report("Не удалось подключиться: " + e.Message); }
@@ -505,6 +525,7 @@ sealed class NetRunner : MonoBehaviour
         writer.WriteLine("# shared-payments"); payments.Dump(writer);
         writer.WriteLine("# quest-participants"); questPresence.Dump(writer);
         writer.WriteLine("# shared-helmets"); helmets?.Dump(writer);
+        writer.WriteLine("# additional-mopeds"); additionalVehicles.Dump(writer);
     }
 
     public void SetLogging(bool on)
@@ -576,7 +597,7 @@ sealed class NetRunner : MonoBehaviour
             session.Host(Now);
         else
             session.Connect(hostId, Now);
-        ModConsole.Print(host ? "Кооператив: ожидаем игроков." : "Кооператив: подключаемся к хозяину.");
+        ModConsole.Print(host ? "Кооператив: ожидаем игроков." : "Кооператив: подключаемся к хосту.");
     }
 
     void OnJoinedLobby(ulong owner)
@@ -658,15 +679,15 @@ sealed class NetRunner : MonoBehaviour
     static string Describe(EndReason reason, RejectReason reject) => reason switch
     {
         EndReason.Left => "",
-        EndReason.HostLeft => "Хозяин закрыл совместную игру.",
+        EndReason.HostLeft => "Хост закрыл совместную игру.",
         EndReason.TimedOut => "Соединение потеряно.",
-        EndReason.ConnectFailed => "Не удалось связаться с хозяином. Проверьте IP и порт.",
+        EndReason.ConnectFailed => "Не удалось связаться с хостом. Проверьте IP и порт.",
         _ => reject switch
         {
             RejectReason.Full => "В игре уже три игрока.",
-            RejectReason.InProgress => "Хозяин уже загрузил мир. Подключайтесь, пока он находится в главном меню.",
-            RejectReason.GameBuildMismatch => "У хозяина другая версия игры.",
-            _ => "У хозяина другая версия мода. Установите одинаковый архив у всех игроков.",
+            RejectReason.InProgress => "Хост уже загрузил мир. Подключайтесь, пока он находится в главном меню.",
+            RejectReason.GameBuildMismatch => "У хоста другая версия игры.",
+            _ => "У хоста другая версия мода. Установите одинаковый архив у всех игроков.",
         },
     };
 
@@ -895,6 +916,7 @@ sealed class NetRunner : MonoBehaviour
         if (session != null && session.IsHost)
             lobby?.SetJoinable(Application.loadedLevelName == "MainMenu");
         flow.OnLevelLoaded();
+        additionalMopeds.CancelSavePreparation();
         recovery.OnLevelLoaded();
         resync.OnLevelLoaded();
         vehicleKeys.OnLevelLoaded();
@@ -959,7 +981,7 @@ sealed class NetRunner : MonoBehaviour
             var sleepStyle = new GUIStyle(GUI.skin.label) { font = overlayFont, fontSize = 18, alignment = TextAnchor.MiddleCenter, wordWrap = true };
             float sx = (Screen.width - 420) * .5f;
             GUI.Box(new Rect(sx, Screen.height - 150, 420, 116), "");
-            GUI.Label(new Rect(sx + 12, Screen.height - 144, 396, 52), sleep.CanCancel ? "Ожидаем игроков: спят " + sleep.ReadyCount + "/" + sleep.NeededCount + "\nBackspace — встать" : "Все спят. Время проматывает хозяин…", sleepStyle);
+            GUI.Label(new Rect(sx + 12, Screen.height - 144, 396, 52), sleep.CanCancel ? "Ожидаем игроков: спят " + sleep.ReadyCount + "/" + sleep.NeededCount + "\nBackspace — встать" : "Все спят. Время проматывает хост…", sleepStyle);
             if (sleep.CanCancel && GUI.Button(new Rect(sx + 70, Screen.height - 84, 280, 36), "Встать и отменить общий сон", new GUIStyle(GUI.skin.button) { font = overlayFont, fontSize = 16 })) sleep.Cancel();
         }
         if (interfaceVisible && death.CanRespawn && Application.loadedLevelName == "GAME")
@@ -978,7 +1000,7 @@ sealed class NetRunner : MonoBehaviour
     {
         if (!Active) return "";
         status.Length = 0;
-        status.Append("САТСУМА: КООПЕРАТИВ  •  ").Append(session.IsHost ? "Хозяин" : "Гость").AppendLine();
+        status.Append("САТСУМА: КООПЕРАТИВ  •  ").Append(session.IsHost ? "Хост" : "Гость").AppendLine();
         for (var i = 0; i < session.Players.Length; i++)
         {
             var p = session.Players[i]; if (p == null) continue;
@@ -1030,6 +1052,7 @@ sealed class NetRunner : MonoBehaviour
         septic?.Detach();
         questPresence?.Detach();
         Leave();
+        additionalMopeds?.Detach();
         heldItems?.Detach();
         companyStress?.Dispose();
         driverHints?.Dispose();

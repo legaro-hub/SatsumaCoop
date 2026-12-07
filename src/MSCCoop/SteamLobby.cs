@@ -19,7 +19,7 @@ sealed class SteamLobby
     const string MenuReady = "menu-ready";
     const string CheckpointRequired = "checkpoint-required";
     internal static string RejoinNotice(string state) => state == CheckpointRequired ?
-        "Мир уже запущен. Для повторного входа хозяину надо сохранить мир и открыть новое лобби; затем используйте новое приглашение или адрес IP." : null;
+        "Мир уже запущен. Для повторного входа хосту надо сохранить мир и открыть новое лобби; затем используйте новое приглашение или адрес IP." : null;
     const int MaxListedMods = 5;
     const int PlayerLimit = Protocol.MaxPlayers;
 
@@ -396,7 +396,7 @@ sealed class SteamLobby
             Failed?.Invoke(response switch
             {
                 EChatRoomEnterResponse.k_EChatRoomEnterResponseFull => "В лобби уже три игрока.",
-                EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist => "Лобби больше нет: хозяин вышел.",
+                EChatRoomEnterResponse.k_EChatRoomEnterResponseDoesntExist => "Лобби больше нет: хост вышел.",
                 _ => "Steam не разрешил войти в лобби (" + response + ").",
             });
             return;
@@ -411,7 +411,7 @@ sealed class SteamLobby
         if (!owner.IsValid() || owner == SteamUser.GetSteamID())
         {
             SteamMatchmaking.LeaveLobby(lobby);
-            Failed?.Invoke("Хозяин покинул лобби во время подключения. Попросите его создать новое.");
+            Failed?.Invoke("Хост покинул лобби во время подключения. Попросите его создать новое.");
             return;
         }
 
@@ -423,9 +423,9 @@ sealed class SteamLobby
         if (SteamMatchmaking.GetLobbyMemberLimit(lobby) != PlayerLimit)
             problem = "Лобби рассчитано на другое число игроков. Создайте новое лобби с одинаковой версией мода.";
         else if (hostProtocol != Protocol.Version.ToString(CultureInfo.InvariantCulture) || hostVersion != modVersion)
-            problem = "Версии мода не совпадают: у хозяина " + hostVersion + " (протокол " + hostProtocol + "), у вас " + modVersion + " (протокол " + Protocol.Version + "). Установите одинаковый SatsumaCoop.dll.";
+            problem = "Версии мода не совпадают: у хоста " + hostVersion + " (протокол " + hostProtocol + "), у вас " + modVersion + " (протокол " + Protocol.Version + "). Установите одинаковый SatsumaCoop.dll.";
         else if (hostBuild != gameBuild.ToString(CultureInfo.InvariantCulture))
-            problem = "Версии игры не совпадают: у хозяина сборка " + hostBuild + ", у вас " + gameBuild + ". Обновите игру до одной версии.";
+            problem = "Версии игры не совпадают: у хоста сборка " + hostBuild + ", у вас " + gameBuild + ". Обновите игру до одной версии.";
 
         if (problem != null)
         {
@@ -462,7 +462,7 @@ sealed class SteamLobby
             return null;
         var text = "Наборы модов различаются. Часть объектов может не синхронизироваться.";
         if (missing.Length > 0)
-            text += " Только у хозяина: " + Names(missing) + ".";
+            text += " Только у хоста: " + Names(missing) + ".";
         if (extra.Length > 0)
             text += " Только у вас: " + Names(extra) + ".";
         return text;

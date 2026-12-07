@@ -201,7 +201,7 @@ sealed class CoopMenu(NetRunner runner)
         GUILayout.Space(8);
         if (connectionMode == 0) DrawSteam(); else DrawIp();
         GUILayout.Space(8);
-        GUILayout.Label("Детали, болты и проводка синхронизируются. Одинаковые версии игры и мода обязательны. Сохраняет хозяин; у гостя используется отдельная копия мира.", dim);
+        GUILayout.Label("Детали, болты и проводка синхронизируются. Одинаковые версии игры и мода обязательны. Сохраняет хост; у гостя используется отдельная копия мира.", dim);
         GUILayout.Label("Отключите оптимизатор MOP и «Заражение» через MSCLoader. Моды с новыми деталями должны совпадать у всех игроков.", dim);
         DrawBackups();
     }
@@ -232,7 +232,7 @@ sealed class CoopMenu(NetRunner runner)
         if (!CampaignNameMessages.ValidName(CampaignNameMessages.Sanitize(campaignDraft)))
         { runner.ShowNotice("Введите название игры: до 40 символов."); return false; }
         if (!runner.Flow.TrySetCampaignName(campaignDraft))
-        { runner.ShowNotice("Название можно изменить только в главном меню хозяина."); return false; }
+        { runner.ShowNotice("Название можно изменить только в главном меню хоста."); return false; }
         campaignDraft = runner.Flow.CampaignName;
         return true;
     }
@@ -247,7 +247,7 @@ sealed class CoopMenu(NetRunner runner)
     {
         if (Application.loadedLevelName != "MainMenu" || (runner.Active && (runner.Session == null || !runner.Session.IsHost))) return false;
         if (!runner.Flow.TrySetCampaignStartsFresh(fresh || !runner.Flow.HasHostSave))
-        { runner.ShowNotice("Режим нового мира можно изменить только в главном меню хозяина."); return false; }
+        { runner.ShowNotice("Режим нового мира можно изменить только в главном меню хоста."); return false; }
         freshSummer = fresh; return true;
     }
 
@@ -307,7 +307,7 @@ sealed class CoopMenu(NetRunner runner)
         foreach (var listing in lobby.FriendLobbies)
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label((string.IsNullOrEmpty(listing.Title) ? "Название не указано" : listing.Title) + "  " + listing.Members + "/" + listing.Limit + "\nХозяин: " + listing.Host);
+            GUILayout.Label((string.IsNullOrEmpty(listing.Title) ? "Название не указано" : listing.Title) + "  " + listing.Members + "/" + listing.Limit + "\nХост: " + listing.Host);
             GUI.enabled = listing.Compatible && !lobby.Pending;
             if (GUILayout.Button(listing.Compatible ? "Войти" : "Другая версия", GUILayout.Width(120)))
             { var id = listing.Id; pending = () => { ApplyName(); runner.JoinSteam(id); }; }
@@ -322,12 +322,12 @@ sealed class CoopMenu(NetRunner runner)
         port = GUILayout.TextField(port, 5);
         GUILayout.EndHorizontal();
         if (GUILayout.Button("Создать игру по IP", GUILayout.Height(30))) pending = Host;
-        GUILayout.Label("IP хозяина игры (IPv4)", header);
+        GUILayout.Label("IP хоста игры (IPv4)", header);
         GUILayout.BeginHorizontal();
         address = GUILayout.TextField(address, 45);
         if (GUILayout.Button("Подключиться", GUILayout.Width(130))) pending = Join;
         GUILayout.EndHorizontal();
-        GUILayout.Label("Подойдёт IP локальной сети или VPN. Для внешнего IP нужны доступные TCP и UDP порты у хозяина.", dim);
+        GUILayout.Label("Подойдёт IP локальной сети или VPN. Для внешнего IP нужны доступные TCP и UDP порты у хоста.", dim);
     }
 
     bool ReadInput(out int value)
@@ -347,14 +347,14 @@ sealed class CoopMenu(NetRunner runner)
     {
         if (!ReadInput(out var value)) return;
         if (!IPAddress.TryParse(address.Trim(), out var ip) || ip.AddressFamily != AddressFamily.InterNetwork)
-        { runner.ShowNotice("Введите IPv4 хозяина, например 192.168.1.10."); return; }
+        { runner.ShowNotice("Введите IPv4 хоста, например 192.168.1.10."); return; }
         runner.JoinLan(ip, value);
     }
 
     void DrawSession(Session session)
     {
         var connected = session.State == SessionState.Connected;
-        GUILayout.Label(session.IsHost ? "Вы — хозяин игры" : connected ? "Подключено к хозяину" : "Подключение…", header);
+        GUILayout.Label(session.IsHost ? "Вы — хост игры" : connected ? "Подключено к хосту" : "Подключение…", header);
         GUILayout.Label(runner.ConnectionInfo, dim);
         if (Application.loadedLevelName == "MainMenu")
         {
@@ -378,7 +378,7 @@ sealed class CoopMenu(NetRunner runner)
         for (var i = 0; i < session.Players.Length; i++)
         {
             var player = session.Players[i]; if (player == null) continue; count++;
-            var text = player.Name + (i == 0 ? " — хозяин" : "") + (i == session.LocalSlot ? " (вы)" : "");
+            var text = player.Name + (i == 0 ? " — хост" : "") + (i == session.LocalSlot ? " (вы)" : "");
             var c = runner.FindConnection(player.Id);
             if (c != null) text += "  •  " + (int)(c.Clock.Rtt * 1000) + " мс";
             GUILayout.Label(text);
@@ -387,7 +387,7 @@ sealed class CoopMenu(NetRunner runner)
         if (Application.loadedLevelName == "MainMenu")
         {
             DrawLooks();
-            GUILayout.Label(session.IsHost ? "Дождитесь друзей и нажмите «Продолжить»." : "Ждите, пока хозяин запустит сохранение. Самостоятельно загружать игру не нужно.", dim);
+            GUILayout.Label(session.IsHost ? "Дождитесь друзей и нажмите «Продолжить»." : "Ждите, пока хост запустит сохранение. Самостоятельно загружать игру не нужно.", dim);
         }
         else
         {
@@ -404,7 +404,7 @@ sealed class CoopMenu(NetRunner runner)
                 GUI.enabled = true;
                 GUILayout.Label(runner.Flow.ReopenStatus, dim);
             }
-            else GUILayout.Label("Для повторного входа попросите хозяина сохранить мир и открыть лобби заново. Затем войдите из главного меню.", dim);
+            else GUILayout.Label("Для повторного входа попросите хоста сохранить мир и открыть лобби заново. Затем войдите из главного меню.", dim);
             var waiting = runner.PendingMechanisms;
             if (waiting.Length > 0) GUILayout.Label("Ожидают включения предмета в игре: " + waiting.Length + ". Подключатся при его использовании.", dim);
             var mechanisms = runner.UnsupportedMechanisms;
@@ -573,7 +573,7 @@ sealed class CoopMenu(NetRunner runner)
                 rosterStatus.normal.textColor=playerReady?new Color(.82f,.91f,.65f):new Color(.61f,.63f,.56f);
                 GUI.Label(new Rect(left+bodyWidth-86,y+1,86,24),playerReady?"ГОТОВ":"НЕ ГОТОВ",rosterStatus);
                 int look=profile!=null?profile.Look:0;
-                string role=slot==0?(slot==session.LocalSlot?" • хозяин, вы":" • хозяин"):slot==session.LocalSlot?" • вы":"";
+                string role=slot==0?(slot==session.LocalSlot?" • хост, вы":" • хост"):slot==session.LocalSlot?" • вы":"";
                 GUI.Label(new Rect(left,y+23,bodyWidth,18),PlayerLooks.Names[Mathf.Clamp(look,0,PlayerLooks.Names.Length-1)]+role,rosterDetail);row++;
             }
             rosterStatus.normal.textColor=rosterDetail.normal.textColor;
@@ -586,17 +586,17 @@ sealed class CoopMenu(NetRunner runner)
             if(GUI.Button(new Rect(actionX,545,214,34),(hostMode.HasValue?(newSummer?"● ":"○ "):"")+"НОВОЕ ЛЕТО 1995",newSummer?summerSelected:summerOption))
             {bool selected=!freshSummer;pending=()=>ApplyCampaignStartMode(selected);}
             GUI.enabled=oldEnabled;
-            string description=!session.IsHost?(hostMode==true?"Хозяин начинает новое лето.":hostMode==false?"Продолжение сохранённого мира.":"Режим выбирает хозяин."):!hasSave?"Сохранения нет. Начнём с нуля.":newSummer?"С нуля. Текущий мир заменится.":"Продолжить сохранённый мир.";
+            string description=!session.IsHost?(hostMode==true?"Хост начинает новое лето.":hostMode==false?"Продолжение сохранённого мира.":"Режим выбирает хост."):!hasSave?"Сохранения нет. Начнём с нуля.":newSummer?"С нуля. Текущий мир заменится.":"Продолжить сохранённый мир.";
             GUI.Label(new Rect(actionX+4,584,206,35),description,summerHint);
             GUI.enabled=oldEnabled&&session.IsHost&&runner.Profiles.CanStart&&runner.Flow.CanStartCoop;
             string start=!runner.Flow.HostTransportIsReady?"ПОДГОТОВКА…":newSummer?"НАЧАТЬ ЛЕТО":"ПРОДОЛЖИТЬ";
-            if(GUI.Button(new Rect(actionX,624,214,42),session.IsHost?start:"ЖДЁМ ХОЗЯИНА",menuButton))pending=()=>Launch(newSummer);
+            if(GUI.Button(new Rect(actionX,624,214,42),session.IsHost?start:"ЖДЁМ ХОСТА",menuButton))pending=()=>Launch(newSummer);
             GUI.enabled=oldEnabled;
             if(GUI.Button(new Rect(actionX,675,214,28),"ПОКИНУТЬ ЛОББИ",lobbyButton))pending=runner.Leave;
         }
         else
         {
-            if(active)GUI.Label(new Rect(left,528,bodyWidth,80),"Подключение к хозяину…",menuText);
+            if(active)GUI.Label(new Rect(left,528,bodyWidth,80),"Подключение к хосту…",menuText);
             else
             {
                 LoadCampaignDraft();GUI.Label(new Rect(left,504,bodyWidth,24),"НАЗВАНИЕ КАМПАНИИ",rosterDetail);
@@ -656,11 +656,11 @@ sealed class CoopMenu(NetRunner runner)
                     if(localAddresses==null)
                         try{localAddresses=string.Join(", ",Array.ConvertAll(Array.FindAll(Dns.GetHostAddresses(Dns.GetHostName()),a=>a.AddressFamily==AddressFamily.InterNetwork),a=>a.ToString()));}
                         catch(Exception){localAddresses="IPv4 в настройках сети Windows";}
-                    GUILayout.Label("АДРЕС ХОЗЯИНА",connectionHint);
+                    GUILayout.Label("АДРЕС ХОСТА",connectionHint);
                     GUILayout.Label(localAddresses,menuText);
                 }
             }
-            else GUILayout.Label("Приглашения отправляет хозяин лобби. Отметьте готовность на основном экране.",connectionHint);
+            else GUILayout.Label("Приглашения отправляет хост лобби. Отметьте готовность на основном экране.",connectionHint);
         }
         else
         {
@@ -687,7 +687,7 @@ sealed class CoopMenu(NetRunner runner)
         foreach(var listing in lobby.FriendLobbies)
         {
             GUILayout.Space(8);GUILayout.BeginHorizontal();
-            GUILayout.Label((string.IsNullOrEmpty(listing.Title)?"Название не указано":listing.Title)+"   "+listing.Members+" / "+listing.Limit+"\nХозяин: "+listing.Host,menuSmall,GUILayout.MinHeight(44),GUILayout.ExpandWidth(true));
+            GUILayout.Label((string.IsNullOrEmpty(listing.Title)?"Название не указано":listing.Title)+"   "+listing.Members+" / "+listing.Limit+"\nХост: "+listing.Host,menuSmall,GUILayout.MinHeight(44),GUILayout.ExpandWidth(true));
             GUILayout.Space(16);
             GUI.enabled=enabled&&listing.Compatible&&!lobby.Pending;
             if(GUILayout.Button(listing.Compatible?"ВОЙТИ":"ДРУГАЯ ВЕРСИЯ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44))){var id=listing.Id;pending=()=>{ApplyName();runner.JoinSteam(id);};}
@@ -720,12 +720,12 @@ sealed class CoopMenu(NetRunner runner)
         GUILayout.Space(16);
         if(GUILayout.Button("СОЗДАТЬ ИГРУ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44)))pending=Host;
         GUILayout.EndHorizontal();
-        GUILayout.Space(16);GUILayout.Label("IP ХОЗЯИНА",connectionHint);
+        GUILayout.Space(16);GUILayout.Label("IP ХОСТА",connectionHint);
         GUILayout.BeginHorizontal();address=GUILayout.TextField(address,45,menuField,GUILayout.Height(44),GUILayout.ExpandWidth(true));
         GUILayout.Space(16);
         if(GUILayout.Button("ПОДКЛЮЧИТЬСЯ",lobbyButton,GUILayout.Width(196),GUILayout.Height(44)))pending=Join;
         GUILayout.EndHorizontal();GUILayout.Space(16);
-        GUILayout.Label("Для одной сети или VPN укажите IPv4 хозяина. У всех должен быть одинаковый порт. Для внешнего IP нужны доступные TCP и UDP у хозяина.",connectionHint);
+        GUILayout.Label("Для одной сети или VPN укажите IPv4 хоста. У всех должен быть одинаковый порт. Для внешнего IP нужны доступные TCP и UDP у хоста.",connectionHint);
     }
 
     void DrawLobby()
@@ -763,7 +763,7 @@ sealed class CoopMenu(NetRunner runner)
                 GUILayout.Label("Адрес: " + localAddresses + " • порт " + port, menuSmall);
             }
         }
-        else GUILayout.Label("Хозяин запустит мир, когда все будут готовы.", menuSmall);
+        else GUILayout.Label("Хост запустит мир, когда все будут готовы.", menuSmall);
         GUILayout.Space(12);
         if (GUILayout.Button("ВЫЙТИ ИЗ ЛОББИ", menuButton, GUILayout.Height(44))) pending = runner.Leave;
     }
@@ -820,7 +820,7 @@ sealed class CoopMenu(NetRunner runner)
 
     void DrawBackups()
     {
-        var show = GUILayout.Toggle(showBackups, " Резервные копии сохранения хозяина");
+        var show = GUILayout.Toggle(showBackups, " Резервные копии сохранения хоста");
         if (show != showBackups)
         {
             pending = () => { showBackups = show; backups = runner.Flow.Backups(); restoreAsked = null; };

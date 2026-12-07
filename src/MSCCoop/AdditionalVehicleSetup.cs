@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using HutongGames.PlayMaker;
 using MSCLoader;
+using MSCCoop.Net;
 using UnityEngine;
 
 namespace MSCCoop;
@@ -13,6 +14,28 @@ namespace MSCCoop;
 // Its native ES2 actions never read or write the original bike's persistent keys.
 sealed class AdditionalVehicleSetup(ObjectRegistry registry)
 {
+    readonly AdditionalMopedPersistence persistence;
+    public AdditionalVehicleSetup(ObjectRegistry registry, AdditionalMopedPersistence persistence) : this(registry)
+    { this.persistence = persistence ?? throw new ArgumentNullException(nameof(persistence)); }
+    public string PersistenceStatus => persistence == null ? "Сеансовые копии без данных кампании" : persistence.Status;
+    public bool LastSaveSucceeded => persistence != null && persistence.LastSaveSucceeded;
+    // Called only after the existing object/vehicle native-save readiness barrier.
+    public bool CaptureSave(string world, object sessionBinding, bool isHost)
+    {
+        if (persistence == null || !persistence.BeginSavePreparation(world, sessionBinding, isHost)) return false;
+        AdditionalMopedRecord[] records = null;
+        if (isHost && copies[0].Go != null && copies[1].Go != null)
+        {
+            records = new AdditionalMopedRecord[2];
+            for (int i = 0; i < records.Length; i++)
+            {
+                var p = copies[i].Go.transform.position; var q = copies[i].Go.transform.rotation;
+                records[i] = new AdditionalMopedRecord { Id = (byte)copies[i].Number, Position = new Vec3 { X = p.x, Y = p.y, Z = p.z }, Rotation = new Quat { X = q.x, Y = q.y, Z = q.z, W = q.w } };
+            }
+        }
+        return persistence.CaptureSave(world, sessionBinding, isHost, records);
+    }
+
     const string OriginalName = "JONNEZ ES(Clone)";
     const string ExitEvent = "SATSUMACOOP_EXTRA_MOPED_LEAVE";
     static readonly Vector3[] Offsets = { new(3.2f, 0, 0), new(-3.2f, 0, 0), new(0, 0, 3.2f), new(0, 0, -3.2f), new(4.5f, 0, 2), new(-4.5f, 0, 2) };
@@ -60,6 +83,8 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
     public bool EnsureExtraMopeds()
     {
         if (Application.loadedLevelName != "GAME") return false;
+        if (persistence != null && !persistence.CanCreate)
+        { foreach (var item in copies) Fail(item, persistence.Status); return false; }
         GameObject source = null;
         foreach (GameObject go in Resources.FindObjectsOfTypeAll(typeof(GameObject)))
             if (go != null && go.name == OriginalName && go.transform.parent == null && go.hideFlags == HideFlags.None && go.GetComponent<CarDynamics>() != null)
@@ -79,7 +104,7 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
     bool EnsureCopy(CopyState item, GameObject source)
     {
         item.Clear();
-        if (!TryPlacement(source, out var position, out var rotation)) return Fail(item, "Рядом со штатным мопедом нет свободного места.");
+        if (!TrySpawnPose((byte)item.Number, source, out var position, out var rotation, out var restored)) return Fail(item, "Рядом со штатным мопедом нет свободного места.");
         try
         {
             // Installed PlayMaker IL: Awake initializes data; first Start enters actions.
@@ -140,7 +165,7 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
             foreach (var body in item.Go.GetComponentsInChildren<Rigidbody>(true)) { body.velocity = Vector3.zero; body.angularVelocity = Vector3.zero; }
             registry.AddSpawned(item.Key, item.Go);
             item.Go.SetActive(true);
-            item.Reason = "Сеансовая копия; сохранение исходного мопеда не изменяется";
+            item.Reason = restored ? "Восстановлено сохранённое положение; ключи штатного мопеда не изменяются" : "Копия размещена рядом со штатным мопедом; " + PersistenceStatus;
             ModConsole.Print("Кооператив: создан дополнительный штатный мопед, отдельный сетевой ID. " + item.Status);
             return true;
         }
@@ -227,6 +252,20 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
         return value;
     }
 
+    bool TrySpawnPose(byte id, GameObject source, out Vector3 position, out Quaternion rotation, out bool restored)
+    {
+        restored = false;
+        if (persistence != null && !persistence.CanCreate)
+        { position = Vector3.zero; rotation = Quaternion.identity; return false; }
+        if (persistence != null && persistence.TrySavedPose(id, out var saved))
+        {
+            position = new Vector3(saved.Position.X, saved.Position.Y, saved.Position.Z);
+            rotation = new Quaternion(saved.Rotation.X, saved.Rotation.Y, saved.Rotation.Z, saved.Rotation.W);
+            restored = true; return true;
+        }
+        return TryPlacement(source, out position, out rotation);
+    }
+
     bool TryPlacement(GameObject source, out Vector3 position, out Quaternion rotation)
     {
         position = Vector3.zero; rotation = Quaternion.Euler(0, source.transform.eulerAngles.y, 0);
@@ -239,6 +278,7 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
             bool reserved = false;
             foreach (var item in copies) if (item.Go != null) { var gap = item.Go.transform.position - floor; gap.y = 0; if (gap.sqrMagnitude < 6.25f) { reserved = true; break; } }
             if (reserved) continue;
+            if (!MopedSpawnClearance.IsClear(floor, rotation, source.transform)) continue;
             // Sweep a conservative bike-sized capsule down into the destination.
             // Ignore triggers explicitly; terrain bounds must not reject the entire map.
             var center = floor + Vector3.up * 2f; var forward = rotation * Vector3.forward * .55f; bool blocked = false;
@@ -264,6 +304,7 @@ sealed class AdditionalVehicleSetup(ObjectRegistry registry)
     bool Fail(CopyState item, string text) { item.Reason = text; ModConsole.Warning("Кооператив: мопед " + item.Number + " не создан: " + text); return false; }
     public void Detach()
     {
+        persistence?.Detach();
         foreach (var item in copies)
         {
             if (item.Go == null) continue;

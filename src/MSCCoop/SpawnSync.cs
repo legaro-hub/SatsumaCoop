@@ -183,7 +183,7 @@ sealed class SpawnSync(ObjectRegistry registry, FsmSync fsms)
             {
                 birth.Warned = true;
                 Unsupported++;
-                ModConsole.Warning("Кооператив: хозяин ещё не подтвердил созданный предмет " + birth.Request.Sequence);
+                ModConsole.Warning("Кооператив: хост ещё не подтвердил созданный предмет " + birth.Request.Sequence);
             }
         }
         if (session.Now < nextBagCheck) return;
